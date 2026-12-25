@@ -10,7 +10,6 @@ import math
 import json
 from pathlib import Path
 import os
-import queue
 import re
 import csv
 from collections import deque
@@ -21,10 +20,6 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
-from OpenMCS_protocol import (
-    FrameParser, MCS_MAGIC, LIVE_BLOCK_MAGIC, MCS_TRAILER,
-    MAX_BINS, MIN_DWELL_CYCLES, EXPECTED_CLOCK_HZ,
-)
 import serial
 import serial.tools.list_ports
 
@@ -32,24 +27,30 @@ os.environ["PYQTGRAPH_QT_LIB"] = "PyQt6"
 import pyqtgraph as pg
 import pyqtgraph.exporters
 
-from PyQt6.QtCore import QEvent, QSettings, QSignalBlocker, QThread, QTimer, Qt, QRect, QRectF, pyqtSignal
+from PyQt6.QtCore import QByteArray, QEvent, QSettings, QSignalBlocker, QThread, QTimer, Qt, QPoint, QRect, QRectF, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QDialog,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QPushButton, QScrollArea, QSpinBox, QSplitter, QStatusBar, QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView,
-    QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget, QToolBar, QDialogButtonBox, QSizePolicy,
 )
 
 APP_NAME = "OpenMCS"
-APP_VERSION = "8.0.6-performance"
+APP_VERSION = "8.1.2-mode-panels"
 USB_BAUD = 115_200
+MCS_MAGIC = b"MCS6"
+LIVE_BLOCK_MAGIC = b"MCB1"
 # All released V3/V4 sketches in this project use the same line protocol.
 # Match the stable family prefix so the maximum-accuracy V4 sketch connects.
 TEENSY_ID = b"OPENMCS_TEENSY4_V"
 STATUS_MAGIC = b"@@OPENMCS:"
+MCS_TRAILER = b"DONE"
+MAX_BINS = 16_384
 DEFAULT_BINS = 10_000
+MIN_DWELL_CYCLES = 3
+EXPECTED_CLOCK_HZ = 100_000_000
 MAX_MCS_DWELL_S = 0.001       # 1 ms/bin
 MAX_MCS_PASS_SPAN_S = 20.0    # supports 16,384 bins at 1 ms/bin
 BG = "#0b1016"
@@ -125,11 +126,7 @@ def linear_fit_active_rate(samples, pass_active_s):
 
 
 def histogram_step_xy(x_values, counts):
-    """Return staircase coordinates when x_values are LEFT EDGES of MCS bins.
-
-    OpenMCS bin i spans [x[i], x[i] + dx].  For example, with a
-    100 ns dwell: bin 0 = 0..100 ns, bin 1 = 100..200 ns, etc.
-    """
+    """Return explicit bin-edge staircase coordinates for MCS histogram display."""
     x = np.asarray(x_values, dtype=np.float64)
     y = np.asarray(counts)
     n = min(x.size, y.size)
@@ -137,25 +134,117 @@ def histogram_step_xy(x_values, counts):
         return np.asarray([], dtype=np.float64), np.asarray([], dtype=np.float64)
     x = x[:n]
     y = y[:n]
-
     if n == 1:
-        # Safe fallback. Normal MCS displays contain multiple bins.
-        dx = 1.0
+        # With one point there is no measured neighbour spacing; use a unit-width
+        # visual bin. Normal MCS operation has many bins, so this is only a safe fallback.
+        half = 0.5
+        edges = np.asarray([x[0] - half, x[0] + half], dtype=np.float64)
     else:
-        dx = float(x[-1] - x[-2])
-        if not math.isfinite(dx) or dx <= 0.0:
-            dx = 1.0
-
-    # x[i] is the LEFT edge, not the center.  Append the right edge of
-    # the final bin, then construct the explicit histogram staircase.
-    edges = np.empty(n + 1, dtype=np.float64)
-    edges[:-1] = x
-    edges[-1] = x[-1] + dx
+        mids = 0.5 * (x[:-1] + x[1:])
+        edges = np.empty(n + 1, dtype=np.float64)
+        edges[1:-1] = mids
+        edges[0] = x[0] - 0.5 * (x[1] - x[0])
+        edges[-1] = x[-1] + 0.5 * (x[-1] - x[-2])
+    # Explicit staircase: horizontal top across each bin and vertical transitions.
     sx = np.repeat(edges, 2)[1:-1]
     sy = np.repeat(y.astype(np.float64, copy=False), 2)
     return sx, sy
 
 
+class FrameParser:
+    """Incremental parser for complete MCS6 and committed-range MCB1 frames."""
+
+    def __init__(self):
+        self.buffer = bytearray()
+        self.discarded_bytes = 0
+        self.invalid_frames = 0
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        frames = []
+        while True:
+            candidates = [
+                index for index in (
+                    self.buffer.find(MCS_MAGIC),
+                    self.buffer.find(LIVE_BLOCK_MAGIC),
+                ) if index >= 0
+            ]
+            magic_index = min(candidates) if candidates else -1
+            if magic_index < 0:
+                preserve = len(MCS_MAGIC) - 1
+                if len(self.buffer) > preserve:
+                    removed = len(self.buffer) - preserve
+                    del self.buffer[:removed]
+                    self.discarded_bytes += removed
+                break
+            if magic_index:
+                del self.buffer[:magic_index]
+                self.discarded_bytes += magic_index
+            live_block = bytes(self.buffer[:4]) == LIVE_BLOCK_MAGIC
+            header_length = 23 if live_block else 19
+            if len(self.buffer) < header_length:
+                break
+            if live_block:
+                (bin_count, block_start, block_count, dwell_cycles,
+                 clock_hz, pass_count, flags) = struct.unpack_from(
+                    "<HHHIIIB", self.buffer, 4
+                )
+                geometry_ok = (
+                    1 <= bin_count <= MAX_BINS
+                    and 1 <= block_count <= bin_count
+                    and block_start < bin_count
+                    and block_start + block_count <= bin_count
+                )
+                transmitted_words = block_count
+            else:
+                bin_count, dwell_cycles, clock_hz, pass_count, flags = struct.unpack_from(
+                    "<HIIIB", self.buffer, 4
+                )
+                block_start = 0
+                block_count = bin_count
+                transmitted_words = bin_count
+                geometry_ok = 1 <= bin_count <= MAX_BINS
+            if not (geometry_ok and dwell_cycles >= MIN_DWELL_CYCLES
+                    and clock_hz == EXPECTED_CLOCK_HZ):
+                del self.buffer[0]
+                self.invalid_frames += 1
+                continue
+            counts_offset = header_length
+            total_offset = counts_offset + transmitted_words * 4
+            trailer_offset = total_offset + 8
+            frame_length = trailer_offset + 4
+            if len(self.buffer) < frame_length:
+                break
+            if bytes(self.buffer[trailer_offset:frame_length]) != MCS_TRAILER:
+                del self.buffer[0]
+                self.invalid_frames += 1
+                continue
+            counts = np.frombuffer(
+                bytes(self.buffer[counts_offset:total_offset]), dtype="<u4"
+            ).copy()
+            reported_total = struct.unpack_from("<Q", self.buffer, total_offset)[0]
+            computed_total = int(counts.sum(dtype=np.uint64))
+            del self.buffer[:frame_length]
+            frames.append((counts, {
+                "bin_count": bin_count,
+                "dwell_cycles": dwell_cycles,
+                "clock_hz": clock_hz,
+                "pass_count": pass_count,
+                "flags": flags,
+                "accumulator_overflow": bool(flags & 0x01),
+                "fifo_overflow": bool(flags & 0x02),
+                "counter_frame": bool((not live_block) and (flags & 0x04)),
+                "trigger_queue_overflow": bool((not live_block) and (flags & 0x08)),
+                "atomic_final": bool((not live_block) and (flags & 0x10)),
+                "live_stream_overflow": bool(live_block and (flags & 0x04)),
+                "live_block": live_block,
+                "block_start": block_start,
+                "block_count": block_count,
+                "reported_total": reported_total,
+                "computed_total": computed_total,
+                "total_ok": reported_total == computed_total,
+            }))
+        return frames
 
 
 def available_ports():
@@ -177,12 +266,14 @@ class SerialWorker(QThread):
     frame_received = pyqtSignal(object, object)
     connection_changed = pyqtSignal(bool, str)
     message = pyqtSignal(str, str)
+    commands_written = pyqtSignal(int)
 
     def __init__(self, port_name):
         super().__init__()
         self.port_name = port_name
         self._stop_event = threading.Event()
-        self._commands = queue.Queue()
+        self._commands = deque()
+        self._command_lock = threading.Lock()
         self._status_buffer = bytearray()
 
     def _parse_instrument_status(self, data):
@@ -215,15 +306,15 @@ class SerialWorker(QThread):
             if message:
                 self.message.emit(message, level)
 
-    @staticmethod
-    def _verify_teensy(serial_port):
+    def _verify_teensy(self, serial_port):
         """Reject a COM port unless the current OpenMCS Teensy sketch answers."""
         serial_port.reset_input_buffer()
         serial_port.write(b"i\n")
-        serial_port.flush()
         reply = bytearray()
         deadline = time.monotonic() + 4.0
         while time.monotonic() < deadline:
+            if self._stop_event.is_set():
+                return b""
             waiting = serial_port.in_waiting
             chunk = serial_port.read(waiting if waiting else 1)
             if chunk:
@@ -237,11 +328,27 @@ class SerialWorker(QThread):
             "Select the Teensy COM port and upload the matching OpenMCS_Teensy4_0.ino sketch."
         )
 
-    def send_command(self, command):
-        self._commands.put(command.strip() + "\n")
+    def send_commands(self, commands, token=0, replace=False):
+        commands = tuple(commands)
+        with self._command_lock:
+            if self._stop_event.is_set():
+                return
+            if replace:
+                self._commands.clear()
+            for index, command in enumerate(commands):
+                self._commands.append((command.strip() + "\n",
+                                       token if index == len(commands) - 1 else 0))
 
-    def stop(self):
-        self._stop_event.set()
+    def send_command(self, command):
+        self.send_commands((command,))
+
+    def stop(self, stop_hardware=False):
+        with self._command_lock:
+            self._commands.clear()
+            if stop_hardware:
+                self._commands.extend((command + "\n", 0)
+                                      for command in ("p", "h 0", "g 0"))
+            self._stop_event.set()
 
     def run(self):
         serial_port = None
@@ -251,16 +358,24 @@ class SerialWorker(QThread):
                 self.port_name, USB_BAUD, timeout=0.05, write_timeout=1.0
             )
             startup_reply = self._verify_teensy(serial_port)
+            if not startup_reply:
+                return
             self._parse_instrument_status(startup_reply)
             self.connection_changed.emit(True, self.port_name)
-            while not self._stop_event.is_set():
-                while True:
-                    try:
-                        command = self._commands.get_nowait()
-                    except queue.Empty:
-                        break
+            while True:
+                with self._command_lock:
+                    entry = self._commands.popleft() if self._commands else None
+                    stopping = self._stop_event.is_set()
+                if entry is not None:
+                    command, token = entry
+                    if stopping and command.strip() not in ("p", "h 0", "g 0"):
+                        continue
                     serial_port.write(command.encode("ascii"))
-                    serial_port.flush()
+                    if token:
+                        self.commands_written.emit(token)
+                    continue
+                if stopping:
+                    break
                 waiting = serial_port.in_waiting
                 data = serial_port.read(waiting if waiting else 1)
                 if data:
@@ -380,10 +495,12 @@ class InsetResizeHandle(QWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event):
-        if self._press_global is not None:
+        if self._press_global is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.mouseMoveEvent(event)
             self._press_global = None
             self._start_size = None
             self.releaseMouse()
+            self.inset.placementChanged.emit()
             event.accept()
             return
         event.ignore()
@@ -392,6 +509,7 @@ class InsetResizeHandle(QWidget):
 class FloatingOverview(QFrame):
     """Layout-independent overview overlay. Drag title; resize with bottom-right grip."""
     navigateRequested = pyqtSignal(float)
+    placementChanged = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -431,6 +549,9 @@ class FloatingOverview(QFrame):
                        self.height() - self.grip.height() - 2)
         self.grip.raise_()
 
+    def is_interacting(self):
+        return self._drag_origin is not None or self.grip._press_global is not None
+
     def eventFilter(self, obj, event):
         if obj is self.title:
             if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
@@ -442,9 +563,13 @@ class FloatingOverview(QFrame):
                 self.move(self._frame_origin + delta)
                 self.raise_()
                 return True
-            if event.type() == QEvent.Type.MouseButtonRelease:
+            if (event.type() == QEvent.Type.MouseButtonRelease and
+                    event.button() == Qt.MouseButton.LeftButton and self._drag_origin is not None):
+                # The last move event can be coalesced; honor the release point.
+                self.move(self._frame_origin + event.globalPosition().toPoint() - self._drag_origin)
                 self._drag_origin = None
                 self._frame_origin = None
+                self.placementChanged.emit()
                 return True
         return super().eventFilter(obj, event)
 
@@ -470,17 +595,63 @@ class FloatingOverview(QFrame):
         grip_border = "#f8fafc" if QColor(background).lightness() < 128 else "#334155"
         self.grip.setThemeColors(grip_bg, grip_border)
 
+class FrontPanelOutline(QWidget):
+    """Selection outline and eight hit targets; mouse events go to the canvas."""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.resizable = True
+        self.members = ()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.hide()
+
+    def _handles(self):
+        w, h = self.width(), self.height()
+        return {"nw": QPoint(5, 5), "n": QPoint(w // 2, 5), "ne": QPoint(w - 6, 5),
+                "w": QPoint(5, h // 2), "e": QPoint(w - 6, h // 2),
+                "sw": QPoint(5, h - 6), "s": QPoint(w // 2, h - 6),
+                "se": QPoint(w - 6, h - 6)}
+
+    def handle_at(self, panel_point):
+        if self.isHidden() or not self.resizable:
+            return None
+        point = panel_point - self.pos()
+        for handle, center in self._handles().items():
+            if abs(point.x() - center.x()) <= 7 and abs(point.y() - center.y()) <= 7:
+                return handle
+        return None
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        accent = QColor("#3189ef")
+        painter.setPen(QPen(accent, 2))
+        painter.drawRect(self.rect().adjusted(5, 5, -6, -6))
+        for rect in self.members:
+            painter.drawRect(rect.adjusted(0, 0, -1, -1))
+        if self.resizable:
+            painter.setBrush(QColor("#f2f7ff"))
+            for point in self._handles().values():
+                painter.drawRect(point.x() - 4, point.y() - 4, 8, 8)
+
+
 class OpenMCSWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("OpenMCS", "OpenMCS")
         self.worker = None
-        self._live_preview_metadata = None
-        self._live_preview_warning = False
-        self.live_preview_timer = QTimer(self)
-        self.live_preview_timer.setSingleShot(True)
-        self.live_preview_timer.setInterval(33)
-        self.live_preview_timer.timeout.connect(self._render_live_preview)
+        self.connected = False
+        self._disconnecting = False
+        self._closing = False
+        self._connection_error = None
+        self.control_state = "idle"
+        self._command_token = 0
+        self._job = None
+        self._pending_mode = None
+        self._active_geometry = None
+        self._histogram_dwell = None
+        self._stop_timer = QTimer(self)
+        self._stop_timer.setSingleShot(True)
+        self._stop_timer.timeout.connect(self._stop_timeout)
         self.latest_counts = None
         self.latest_metadata = None
         self.mcs_latest_counts = None
@@ -522,7 +693,6 @@ class OpenMCSWindow(QMainWindow):
         # User-requested live auto-range. Off by default so acquisition does not move the view.
         self.mcs_manual_autorange = False
         self.mcs_clear_pending = False
-        self.configured_signature = None
         self.highlighted_bins = None
         # Frozen comparison/reference histogram. This is GUI-only and survives
         # new acquisitions until explicitly replaced or removed.
@@ -557,7 +727,6 @@ class OpenMCSWindow(QMainWindow):
         self.eta_display_rate = None
         self.eta_last_display_update = time.monotonic()
         self.eta_display_period_s = 5.0
-        self._counter_start_pending = False
         # Independent plot view ranges are preserved when switching modes.
         self._mcs_saved_view = None
         self._counter_saved_view = None
@@ -567,10 +736,6 @@ class OpenMCSWindow(QMainWindow):
         self.clock_frequency_hz = self.settings.value(
             "calibration/clock_hz", float(EXPECTED_CLOCK_HZ), float
         )
-        self._layout_editor = None
-        self._layout_selected_widget = None
-        self._layout_selected_style = ""
-        self._layout_edit_active = False
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION} — Multichannel Scaler")
         self.resize(1280, 780)
@@ -598,10 +763,22 @@ class OpenMCSWindow(QMainWindow):
         # Preserve a useful plot height on smaller displays. The main window
         # becomes vertically scrollable instead of compressing labels, toolbars,
         # and plots until text disappears.
-        root.setMinimumSize(900, 820)
+        root.setMinimumSize(900, 560)
         scroll_area.setWidget(root)
         self.main_scroll_area = scroll_area
-        self.setCentralWidget(scroll_area)
+        shell = QWidget()
+        shell_layout = QVBoxLayout(shell)
+        self._central_shell_layout = shell_layout
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+        self.mode_navigation = QFrame()
+        self.mode_navigation.setObjectName("ModeNavigation")
+        self.mode_navigation_layout = QHBoxLayout(self.mode_navigation)
+        self.mode_navigation_layout.setContentsMargins(14, 3, 14, 3)
+        self.mode_navigation_layout.setSpacing(8)
+        shell_layout.addWidget(self.mode_navigation)
+        shell_layout.addWidget(scroll_area, 1)
+        self.setCentralWidget(shell)
         outer = QVBoxLayout(root)
         outer.setContentsMargins(14, 12, 14, 10)
         outer.setSpacing(10)
@@ -612,8 +789,7 @@ class OpenMCSWindow(QMainWindow):
         self.app_title_label = QLabel("OpenMCS")
         self.app_title_label.setObjectName("CompactTitle" if os.environ.get("OPENQMA_EMBEDDED") else "AppTitle")
         self.app_subtitle_label = QLabel(
-            "Triggered multichannel scaler · 100 MHz FPGA accumulation · "
-            "GUI v6.7"
+            "Multichannel scaler & dual-input counter · 100 MHz acquisition"
         )
         self.app_subtitle_label.setObjectName("AppSubtitle")
         self.app_subtitle_label.setWordWrap(True)
@@ -650,7 +826,8 @@ class OpenMCSWindow(QMainWindow):
         mode_layout.addWidget(mode_label)
         mode_layout.addWidget(self.mcs_mode_button)
         mode_layout.addWidget(self.counter_mode_button)
-        header.addWidget(mode_switch)
+        self.mode_navigation_layout.addWidget(mode_switch)
+        self.mode_navigation_layout.addStretch(1)
 
         self.setup_button = QPushButton("Setup")
         self.setup_button.setToolTip("Show acquisition setup (Ctrl+, or F2)")
@@ -663,8 +840,8 @@ class OpenMCSWindow(QMainWindow):
         self.theme_combo.setToolTip("Interface color theme")
         self.help_button = QPushButton("Help")
         self.help_button.setToolTip("Open help and keyboard shortcuts (F1)")
-        self.layout_button = QPushButton("Edit layout")
-        self.layout_button.setToolTip("Show, hide, and resize the workspace panels")
+        self.layout_button = QPushButton("Edit front panel")
+        self.layout_button.setToolTip("Drag and resize items directly on the front panel")
         self.header_actions = QWidget()
         self.header_actions_layout = QHBoxLayout(self.header_actions)
         self.header_actions_layout.setContentsMargins(0, 0, 0, 0)
@@ -677,7 +854,7 @@ class OpenMCSWindow(QMainWindow):
         header.addWidget(self.header_actions)
         self.connection_badge = QLabel("●  DISCONNECTED")
         self.connection_badge.setObjectName("ConnectionBadge")
-        header.addWidget(self.connection_badge)
+        self.mode_navigation_layout.addWidget(self.connection_badge)
         outer.addLayout(header)
 
         # The right Status/ROI pane spans the full working height.  Everything
@@ -685,7 +862,7 @@ class OpenMCSWindow(QMainWindow):
         # receives essentially all remaining space.
         self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.workspace_splitter.setChildrenCollapsible(False)
-        self.workspace_splitter.setHandleWidth(3)
+        self.workspace_splitter.setHandleWidth(6)
         outer.addWidget(self.workspace_splitter, 1)
 
         left_workspace = QWidget()
@@ -703,11 +880,12 @@ class OpenMCSWindow(QMainWindow):
         self.instrument_label = QLabel("Instrument")
         connection_layout.addWidget(self.instrument_label)
         self.port_combo = QComboBox()
-        self.port_combo.setMinimumWidth(220)
+        self.port_combo.setMinimumWidth(120)
         self.refresh_button = QPushButton("Refresh")
         self.connect_button = QPushButton("Connect")
         self.connect_button.setObjectName("PrimaryButton")
         self.auto_connect_check = QCheckBox("Auto-connect")
+        self.auto_connect_check.setToolTip("Connect once at launch. Acquisition still requires Start.")
         self.auto_connect_check.setChecked(True)
         connection_layout.addWidget(self.port_combo, 1)
         connection_layout.addWidget(self.refresh_button)
@@ -730,7 +908,7 @@ class OpenMCSWindow(QMainWindow):
         self.save_directory_edit = QLineEdit()
         self.save_directory_edit.setPlaceholderText("Experiment folder")
         self.save_directory_edit.setToolTip("Folder used by Save Data")
-        self.save_directory_edit.setMinimumWidth(220)
+        self.save_directory_edit.setMinimumWidth(100)
 
         self.browse_save_directory_button = QPushButton("Browse…")
         self.browse_save_directory_button.setToolTip("Choose experiment folder")
@@ -746,7 +924,7 @@ class OpenMCSWindow(QMainWindow):
             "Base filename. Save Data always creates CSV and optionally creates PNG. "
             "The entered name is preserved; an existing name receives a numbered suffix."
         )
-        self.run_name_edit.setMinimumWidth(150)
+        self.run_name_edit.setMinimumWidth(90)
         save_layout.addWidget(self.run_name_edit, 1)
 
         self.data_settings_button = QPushButton("Data Settings…")
@@ -755,7 +933,7 @@ class OpenMCSWindow(QMainWindow):
         )
         save_layout.addWidget(self.data_settings_button)
 
-        self.save_image_check = QCheckBox("Save image")
+        self.save_image_check = QCheckBox("PNG")
         self.save_image_check.setChecked(True)
         self.save_image_check.setToolTip("Save a PNG together with the CSV")
         save_layout.addWidget(self.save_image_check)
@@ -828,7 +1006,7 @@ class OpenMCSWindow(QMainWindow):
 
         self.self_test_check = QCheckBox("Test mode / Self test")
         self.self_test_check.setToolTip(
-            "Continuously generate the Teensy hardware self-test signals. This state persists across MCS/Counter mode changes."
+            "Use the Teensy hardware test signal on the next Start. This choice is shared across modes."
         )
         self.counter_self_test_check = QCheckBox("Test mode / Self test")
         self.counter_self_test_check.setToolTip(
@@ -836,7 +1014,7 @@ class OpenMCSWindow(QMainWindow):
         )
         self.internal_signal_check = QCheckBox("Internal signal")
         self.internal_signal_check.setToolTip(
-            "Continuously generate the signal on Teensy pin 9"
+            "Use a Teensy pin 9 signal on the next Start"
         )
 
         self.counter_dwell_label = QLabel("Counter dwell")
@@ -877,7 +1055,10 @@ class OpenMCSWindow(QMainWindow):
         self.mode_description.setObjectName("HintLabel")
         self.mode_description.setWordWrap(True)
 
-        setup_form = QFormLayout()
+        self.mcs_setup_fields = QWidget()
+        setup_form = QFormLayout(self.mcs_setup_fields)
+        setup_form.setContentsMargins(0, 0, 0, 0)
+        self.setup_form = setup_form
         setup_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         setup_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         setup_form.setHorizontalSpacing(10)
@@ -885,6 +1066,7 @@ class OpenMCSWindow(QMainWindow):
         setup_form.addRow(self.bins_label, self.bins_spin)
 
         dwell_row = QWidget()
+        self.dwell_row = dwell_row
         dwell_box = QHBoxLayout(dwell_row)
         dwell_box.setContentsMargins(0, 0, 0, 0)
         dwell_box.setSpacing(5)
@@ -892,12 +1074,18 @@ class OpenMCSWindow(QMainWindow):
         dwell_box.addWidget(self.dwell_unit)
         setup_form.addRow(self.dwell_label, dwell_row)
         setup_form.addRow(self.trigger_label, self.trigger_spin)
-        setup_form.addRow("Trigger edge", self.trigger_edge_combo)
+        self.trigger_edge_label = QLabel("Trigger edge")
+        setup_form.addRow(self.trigger_edge_label, self.trigger_edge_combo)
         setup_form.addRow(self.max_passes_label, self.max_passes_spin)
-        setup_form.addRow("", self.unlimited_passes_check)
+        setup_form.addRow(self.unlimited_passes_check)
         setup_form.addRow(self.test_passes_label, self.test_passes_spin)
-        setup_form.addRow(self.counter_dwell_label, self.counter_dwell_spin)
-        setup.addLayout(setup_form)
+        setup.addWidget(self.mcs_setup_fields)
+        self.counter_setup_fields = QWidget()
+        counter_form = QFormLayout(self.counter_setup_fields)
+        counter_form.setContentsMargins(0, 0, 0, 0)
+        counter_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        counter_form.addRow(self.counter_dwell_label, self.counter_dwell_spin)
+        setup.addWidget(self.counter_setup_fields)
 
         setup.addWidget(self.internal_signal_check)
         setup.addWidget(self.self_test_check)
@@ -926,9 +1114,16 @@ class OpenMCSWindow(QMainWindow):
         cal.addWidget(self.clock_frequency_spin, 1, 1)
         cal.addWidget(self.clock_frequency_apply_button, 2, 0)
         cal.addWidget(self.clock_frequency_reset_button, 2, 1)
+        self.calibration_toggle_button = QPushButton("Clock calibration ▸")
+        self.calibration_toggle_button.setCheckable(True)
+        self.calibration_toggle_button.setToolTip("Expand measured-clock calibration settings")
+        self.calibration_toggle_button.toggled.connect(self._set_calibration_visible)
+        setup.addWidget(self.calibration_toggle_button)
         setup.addWidget(self.calibration_group)
+        self.calibration_group.hide()
 
         run_row = QGridLayout()
+        self.setup_run_layout = run_row
         run_row.setHorizontalSpacing(6)
         run_row.setVerticalSpacing(6)
         run_row.addWidget(self.run_button, 0, 0)
@@ -943,14 +1138,15 @@ class OpenMCSWindow(QMainWindow):
         self.plot_frame = plot_frame
         plot_frame.setObjectName("PlotPanel")
         plot_layout = QVBoxLayout(plot_frame)
-        plot_layout.setContentsMargins(8, 8, 8, 8)
+        plot_layout.setContentsMargins(12, 10, 12, 10)
+        plot_layout.setSpacing(8)
         title_toolbar = QHBoxLayout()
         plot_toolbar = QHBoxLayout()
         self.title_toolbar = title_toolbar
         self.plot_toolbar = plot_toolbar
         self.quick_run_button = QPushButton("▶ Start")
         self.quick_run_button.setObjectName("RunButton")
-        self.quick_run_button.setToolTip("Start acquisition (F5)")
+        self.quick_run_button.setToolTip("Apply current settings and start acquisition (F5)")
         self.quick_stop_button = QPushButton("■ Stop")
         self.quick_stop_button.setToolTip("Stop acquisition (Shift+F5 or Esc)")
         self.quick_clear_button = QPushButton("Clear")
@@ -1030,11 +1226,15 @@ class OpenMCSWindow(QMainWindow):
         plot_toolbar.addWidget(self.counter_trigger_color_button)
         plot_toolbar.addWidget(self.plot_rate_check)
         plot_toolbar.addWidget(self.clear_rate_button)
-        plot_toolbar.addWidget(self.trace_color_button)
-        plot_toolbar.addWidget(self.save_csv_button)
-        plot_toolbar.addWidget(self.save_plot_button)
+        self.export_toolbar = QHBoxLayout()
+        self.export_toolbar.setSpacing(6)
+        self.export_toolbar.addStretch(1)
+        self.export_toolbar.addWidget(self.trace_color_button)
+        self.export_toolbar.addWidget(self.save_csv_button)
+        self.export_toolbar.addWidget(self.save_plot_button)
         plot_layout.addLayout(title_toolbar)
         plot_layout.addLayout(plot_toolbar)
+        plot_layout.addLayout(self.export_toolbar)
         self.selection_view_box = SelectionViewBox()
         self.plot = pg.PlotWidget(viewBox=self.selection_view_box)
         self.plot.setBackground(BG)
@@ -1062,8 +1262,13 @@ class OpenMCSWindow(QMainWindow):
             brush=pg.mkBrush(54, 197, 240, 55), pen=pg.mkPen(CYAN, width=1.2))
         self.overview.addItem(self.overview_zoom)
         self.overview.navigateRequested.connect(self._navigate_from_overview)
+        self.overview.placementChanged.connect(self._remember_overview_position)
+        self._overview_preference = None
+        self._legacy_overview_preference = None
+        self.main_scroll_area.viewport().installEventFilter(self)
         self.plot.getViewBox().sigRangeChanged.connect(self._update_overview_zoom)
         QTimer.singleShot(0, self._position_overview)
+        self.plot.getViewBox().sigResized.connect(self._position_overview)
         self.counter_trigger_view = pg.ViewBox()
         self.plot.scene().addItem(self.counter_trigger_view)
         self.counter_trigger_axis = self.plot.getAxis("right")
@@ -1087,7 +1292,7 @@ class OpenMCSWindow(QMainWindow):
         self.counter_trigger_view.addItem(self.counter_trigger_curve)
         self.plot.showAxis("right", show=False)
         self.counter_trigger_axis.setLabel(
-            "Trigger input (H2)", units="cps", color=self.counter_trigger_color
+            "Trigger", units="cps", color=self.counter_trigger_color
         )
         self.counter_trigger_view.setVisible(False)
         self.counter_trigger_curve.setVisible(False)
@@ -1120,7 +1325,7 @@ class OpenMCSWindow(QMainWindow):
         self.difference_plot.showGrid(x=True, y=True, alpha=0.18)
         self.difference_plot.setLabel("bottom", "Time after trigger", units="s")
         self.difference_plot.getAxis("bottom").enableAutoSIPrefix(True)
-        self.difference_plot.setLabel("left", "Net count rate", units="cps")
+        self.difference_plot.setLabel("left", "Net rate", units="cps")
         self.difference_plot.setTitle("Signal − average noise")
         self.difference_plot.setMenuEnabled(True)
         self.difference_curve = self.difference_plot.plot(
@@ -1139,7 +1344,7 @@ class OpenMCSWindow(QMainWindow):
         self.rate_plot.setBackground(BG)
         self.rate_plot.showGrid(x=True, y=True, alpha=0.18)
         self.rate_plot.setLabel("bottom", "Elapsed acquisition time", units="s")
-        self.rate_plot.setLabel("left", "Robust active-window rate", units="cps")
+        self.rate_plot.setLabel("left", "Count rate", units="cps")
         self.rate_plot.setMenuEnabled(True)
         self.rate_curve = self.rate_plot.plot(
             pen=pg.mkPen(GREEN, width=1.5), connect="finite"
@@ -1273,7 +1478,14 @@ class OpenMCSWindow(QMainWindow):
             value_widget.setWordWrap(True)
 
         self.counter_status_group = QGroupBox("Simple counter statistics")
-        counter_status_form = QFormLayout(self.counter_status_group)
+        counter_status_layout = QVBoxLayout(self.counter_status_group)
+        counter_status_layout.setContentsMargins(12, 14, 12, 12)
+        counter_status_layout.setSpacing(14)
+        counter_status_form = QFormLayout()
+        counter_status_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        counter_status_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        counter_status_form.setHorizontalSpacing(12)
+        counter_status_form.setVerticalSpacing(10)
         self.counter_stat_current = QLabel("—")
         self.counter_stat_trigger_current = QLabel("—")
         self.counter_stat_mean = QLabel("—")
@@ -1283,8 +1495,25 @@ class OpenMCSWindow(QMainWindow):
         self.counter_stat_max = QLabel("—")
         self.counter_stat_elapsed = QLabel("—")
         self.counter_stat_samples = QLabel("0")
-        counter_status_form.addRow("Signal CPS (H4)", self.counter_stat_current)
-        counter_status_form.addRow("Trigger CPS (H2)", self.counter_stat_trigger_current)
+        for title, number, role in (
+            ("SIGNAL · H4", self.counter_stat_current, "signal"),
+            ("TRIGGER · H2", self.counter_stat_trigger_current, "trigger"),
+        ):
+            card = QFrame()
+            card.setObjectName("CounterCard")
+            card_box = QVBoxLayout(card)
+            card_box.setContentsMargins(12, 10, 12, 10)
+            card_box.setSpacing(4)
+            caption = QLabel(title)
+            caption.setObjectName("CounterCaption")
+            number.setObjectName("CounterNumber")
+            number.setProperty("channel", role)
+            number.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            number.setWordWrap(True)
+            card_box.addWidget(caption)
+            card_box.addWidget(number)
+            counter_status_layout.addWidget(card)
+        counter_status_layout.addLayout(counter_status_form)
         counter_status_form.addRow("Mean CPS", self.counter_stat_mean)
         counter_status_form.addRow("Std. deviation", self.counter_stat_std)
         counter_status_form.addRow("Relative std. dev.", self.counter_stat_rsd)
@@ -1305,11 +1534,11 @@ class OpenMCSWindow(QMainWindow):
         self.side_tabs.addTab(analysis_tab, "ROI analysis")
         # Wide enough that status labels never truncate; no fixed maximum so
         # the user can drag the splitter wider on large displays.
-        self.side_tabs.setMinimumWidth(360)
+        self.side_tabs.setMinimumWidth(300)
         self.workspace_splitter.addWidget(self.side_tabs)
         self.workspace_splitter.setStretchFactor(0, 1)
         self.workspace_splitter.setStretchFactor(1, 0)
-        self.workspace_splitter.setSizes([1120, 400])
+        self.workspace_splitter.setSizes([900, 330])
 
         self.selection_panel = QFrame()
         self.selection_panel.setObjectName("SelectionPanel")
@@ -1347,6 +1576,7 @@ class OpenMCSWindow(QMainWindow):
         self.status_frame_kind = QLabel("NO DATA")
         self.status_frame_kind.setObjectName("HintLabel")
         status.addWidget(self.status_message, 1)
+        self._init_save_notification(status)
         status.addPermanentWidget(self.status_frame_kind)
         status.addPermanentWidget(self.status_timing)
         status.addPermanentWidget(self.x_axis_label)
@@ -1363,7 +1593,7 @@ class OpenMCSWindow(QMainWindow):
         }
         for target in self._page_scroll_wheel_targets:
             target.installEventFilter(self)
-        self._initialize_layout_editor_model()
+        self._init_front_panel(root)
         self._update_quantization()
 
     def _region_spin(self, value):
@@ -1375,7 +1605,7 @@ class OpenMCSWindow(QMainWindow):
 
     def _connect_signals(self):
         self.setup_button.clicked.connect(self._show_acquisition_popup)
-        self.layout_button.clicked.connect(self._show_layout_editor)
+        self.layout_button.clicked.connect(self._toggle_front_panel)
         self.shortcuts_button.toggled.connect(self._toggle_shortcuts_window)
         self.theme_combo.currentIndexChanged.connect(self._apply_theme)
         self.help_button.clicked.connect(self.show_help)
@@ -1385,7 +1615,7 @@ class OpenMCSWindow(QMainWindow):
         self.refresh_button.clicked.connect(self.refresh_ports)
         self.connect_button.clicked.connect(self.toggle_connection)
         self.configure_button.clicked.connect(self.configure_acquisition)
-        self.trigger_edge_combo.currentIndexChanged.connect(self._apply_trigger_edge)
+        self.trigger_edge_combo.currentIndexChanged.connect(self._setup_edited)
         self.run_button.clicked.connect(self.start_run)
         self.external_button.clicked.connect(self.start_external)
         self.stop_button.clicked.connect(self.stop_run)
@@ -1444,8 +1674,14 @@ class OpenMCSWindow(QMainWindow):
         for spin in (self.signal_start, self.signal_end, self.noise_start, self.noise_end):
             spin.valueChanged.connect(self._spins_changed)
         self.reset_regions_button.clicked.connect(self.reset_regions)
+        for spin in (self.bins_spin, self.dwell_spin, self.trigger_spin,
+                     self.max_passes_spin, self.test_passes_spin, self.counter_dwell_spin):
+            spin.valueChanged.connect(self._setup_edited)
+        self.dwell_unit.currentIndexChanged.connect(self._setup_edited)
+        self.unlimited_passes_check.toggled.connect(self._setup_edited)
 
     def _restore_settings(self):
+        self._restoring_settings = True
         self.auto_connect_check.setChecked(self.settings.value("connection/auto", True, type=bool))
         self._load_data_settings()
         default_save_dir = str(Path.home() / "Documents" / "OpenMCS Data")
@@ -1461,8 +1697,10 @@ class OpenMCSWindow(QMainWindow):
         self.bins_spin.setValue(
             self.settings.value("acquisition/bins", DEFAULT_BINS, int)
         )
+        self.dwell_unit.setCurrentIndex(max(0, min(self.dwell_unit.count() - 1,
+                                                 self.settings.value("acquisition/dwell_unit", 0, int))))
+        self._mcs_limits_changed()
         self.dwell_spin.setValue(self.settings.value("acquisition/dwell_value", 100.0, float))
-        self.dwell_unit.setCurrentIndex(self.settings.value("acquisition/dwell_unit", 0, int))
         self.trigger_spin.setValue(self.settings.value("acquisition/trigger_hz", 100, int))
         saved_edge = self.settings.value("acquisition/trigger_edge", "r", str)
         edge_index = self.trigger_edge_combo.findData(saved_edge)
@@ -1531,21 +1769,21 @@ class OpenMCSWindow(QMainWindow):
         self.x_axis_combo.setCurrentIndex(max(0, x_axis_index))
         self._mcs_limits_changed()
         self._update_clock_status()
-        workspace_state = self.settings.value("layout/workspace_splitter")
-        vertical_state = self.settings.value("layout/vertical_plot_splitter")
-        plot_state = self.settings.value("layout/plot_splitter")
-        if workspace_state is not None:
-            self.workspace_splitter.restoreState(workspace_state)
-        if vertical_state is not None:
-            self.vertical_plot_splitter.restoreState(vertical_state)
-        if plot_state is not None:
-            self.plot_splitter.restoreState(plot_state)
-        self._restore_layout_customization()
+        QTimer.singleShot(0, self._load_active_front_panel)
+        geometry = self.settings.value("layout/main_window_geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        self._restore_overview_preferences()
+        self.auto_y_check.setChecked(self.settings.value("appearance/live_fit_y", False, bool))
+        self.log_y_check.setChecked(self.settings.value("appearance/log_y", False, bool))
+        self.difference_button.setChecked(self.settings.value("appearance/difference", False, bool))
+        self.calibration_toggle_button.setChecked(self.settings.value("layout/calibration_expanded", False, bool))
+        self._restoring_settings = False
 
     def _save_settings(self):
         values = {
             "connection/auto": self.auto_connect_check.isChecked(),
-            "connection/port": self.port_combo.currentData() or "",
+            "connection/port": self.settings.value("connection/port", "", str) or self.port_combo.currentData() or "",
             "data/save_directory": self.save_directory_edit.text().strip(),
             "data/run_name": self.run_name_edit.text().strip(),
             "data/save_image": self.save_image_check.isChecked(),
@@ -1578,21 +1816,20 @@ class OpenMCSWindow(QMainWindow):
         }
         for key, value in values.items():
             self.settings.setValue(key, value)
-        self.settings.setValue(
-            "layout/workspace_splitter", self.workspace_splitter.saveState()
-        )
-        self.settings.setValue(
-            "layout/vertical_plot_splitter", self.vertical_plot_splitter.saveState()
-        )
-        self.settings.setValue("layout/plot_splitter", self.plot_splitter.saveState())
-        self._save_layout_customization()
+        self.settings.setValue("layout/main_window_geometry", self.saveGeometry())
+        self.settings.setValue("appearance/live_fit_y", self.auto_y_check.isChecked())
+        self.settings.setValue("appearance/log_y", self.log_y_check.isChecked())
+        self.settings.setValue("appearance/difference", self.difference_button.isChecked())
+        self.settings.setValue("layout/calibration_expanded", self.calibration_toggle_button.isChecked())
+        self._save_front_panel()
+        self.settings.sync()
 
     def _install_shortcuts(self):
         self.shortcuts = []
 
         def bind(keys, callback):
             shortcut = QShortcut(QKeySequence(keys), self)
-            shortcut.activated.connect(callback)
+            shortcut.activated.connect(lambda: callback() if not self._front_active else None)
             self.shortcuts.append(shortcut)
 
         bind("F1", self.show_help)
@@ -1739,7 +1976,7 @@ class OpenMCSWindow(QMainWindow):
             self.plot.getAxis("left").setPen(self.counter_signal_color)
             self.plot.getAxis("left").setTextPen(self.counter_signal_color)
             self.plot.setLabel(
-                "left", "Signal input (H4)", units="cps",
+                "left", "Signal", units="cps",
                 color=self.counter_signal_color,
             )
         self.counter_signal_color_button.setStyleSheet(
@@ -1757,7 +1994,7 @@ class OpenMCSWindow(QMainWindow):
         self.counter_trigger_axis.setPen(pg.mkPen(self.counter_trigger_color))
         self.counter_trigger_axis.setTextPen(pg.mkPen(self.counter_trigger_color))
         self.counter_trigger_axis.setLabel(
-            "Trigger input (H2)", units="cps",
+            "Trigger", units="cps",
             color=self.counter_trigger_color,
         )
         self.counter_trigger_color_button.setStyleSheet(
@@ -1777,15 +2014,19 @@ class OpenMCSWindow(QMainWindow):
             "the small colored button beside each channel changes its color.</p>"
             "<p><b>Setup</b> reveals bins, dwell, trigger, and counter settings. "
             "Keep it collapsed for a plot-focused acquisition view.</p>"
+            "<p><b>Edit front panel:</b> drag controls or panels to place them. "
+            "Alt-click to select a panel. Shift-click to select multiple items, then use Group "
+            "to move them together. Set their font size in the toolbar, or double-click one item "
+            "to edit its appearance. Pull a handle to resize an individual item. Press Done to resume operation.</p>"
             "<p><b>Saving:</b> choose a Save to folder and Run name once, then use Save Data to write both CSV and PNG without another dialog. Existing names are protected with _002, _003, etc.</p>"
-            "<p><b>MCS:</b> set Max passes (or Continuous / unlimited), apply the configuration, then use Run internal, "
-            "Run external, or Stop. MCS dwell is limited to 1 ms/bin and each pass to 20 s total. The horizontal axis is physical time after trigger.</p>"
+            "<p><b>MCS:</b> set the dwell, bins, and total pass target. Start applies the settings "
+            "before arming. A changed dwell clears the previous histogram on Start. "
+            "Stop lets the active pass finish and waits for its final histogram.</p>"
             "<p><b>Counter:</b> choose Simple counter, select the active dwell, "
             "then Start counter. No external trigger source is required.</p>"
-            "<p><b>Self Test:</b> select MCS, enable Self test in Setup, click Prepare self-test, "
-            "the dwell time and pass count, then click Start self-test. The stimulus "
-            "continues independently while the FPGA accepts the selected passes. It generates one event/pass in bins "
-            "4, 49, 499, and 3,999 for the selected dwell.</p>"
+            "<p><b>Self Test:</b> select the test option in Setup, then press Start. The Teensy "
+            "generates the test stimulus while the FPGA acquires. Stop leaves the stimulus intact "
+            "until the final histogram arrives or the wait expires.</p>"
             "<p><b>ROI:</b> enable ROI, drag signal and noise regions, and optionally "
             "enable Difference for a side-by-side background-subtracted CPS plot.</p>"
             "<p><b>Interactive inspection:</b> Ctrl+left-click selects one bin; hold Ctrl and left-drag across "
@@ -1828,13 +2069,12 @@ class OpenMCSWindow(QMainWindow):
             if index >= 0:
                 self.port_combo.setCurrentIndex(index)
         self.connect_button.setEnabled(bool(ports))
-        if not ports:
+        if not ports and current is not None:
             self._show_status("No serial instruments detected", "warning")
 
     def _try_initial_auto_connect(self):
         if self._auto_connect_attempted or not self.auto_connect_check.isChecked():
             return
-        self._auto_connect_attempted = True
         if self.port_combo.count() and self.worker is None:
             self.toggle_connection()
 
@@ -1846,67 +2086,135 @@ class OpenMCSWindow(QMainWindow):
         if not port_name:
             self._show_status("Select a COM port first", "warning")
             return
-        self.connect_button.setEnabled(False)
-        self._show_status(f"Connecting to {port_name}…")
+        self._auto_connect_attempted = True
+        self._connection_error = None
+        self.settings.setValue("connection/port", port_name)
         worker = SerialWorker(port_name)
-        worker.frame_received.connect(self.handle_frame)
+        worker.frame_received.connect(self._on_serial_frame)
         worker.connection_changed.connect(self.handle_connection)
-        worker.message.connect(self._show_status)
+        worker.commands_written.connect(self._on_commands_written)
+        worker.message.connect(self._on_worker_message)
+        worker.finished.connect(self._on_worker_finished)
         self.worker = worker
+        self._set_connected(False)
+        self._show_status(f"Connecting to {port_name}…")
         worker.start()
 
     def disconnect_serial(self):
-        if self.worker is None:
+        if self.worker is None or self._disconnecting:
             return
+        self._disconnecting = True
+        self._invalidate_job()
+        self._stop_timer.stop()
+        self._pending_mode = None
+        self._set_run_state("idle")
+        self._finish_acquisition_timing()
+        self.worker.stop(stop_hardware=self.connected)
+        self._set_connected(False)
         self._show_status("Disconnecting…")
-        self.worker.stop()
-        if not self.worker.wait(1500):
-            self._show_status("Serial connection is taking longer to close", "warning")
+
+    def _on_worker_message(self, message, level):
+        if self.sender() is not self.worker:
+            return
+        if level == "error":
+            self._connection_error = message
+        if not self._disconnecting:
+            self._show_status(message, level)
 
     def handle_connection(self, connected, port_name):
+        if self.sender() is not self.worker or self._disconnecting:
+            return
         if connected:
+            # Reopen in a known stopped state. Preferences are staged until
+            # Apply/Start, so reconnect never restarts the stimulus.
+            self.worker.send_commands(("p", "h 0", "g 0"))
             self._set_connected(True)
-            self.send(f"g {1 if self.internal_signal_check.isChecked() else 0}")
-            self.send(f"h {1 if self.self_test_check.isChecked() else 0}")
-            self._apply_trigger_edge()
-            self._show_status(f"Connected to {port_name}", "success")
+            self._show_status(f"Connected to {port_name} · ready to start", "success")
         else:
-            if self.sender() is self.worker:
-                self.worker = None
             self._set_connected(False)
-            self.acquisition_running = False
-            self._finish_acquisition_timing()
-            self.configured_signature = None
-            self._show_status("Disconnected", "warning")
-            QTimer.singleShot(0, self.refresh_ports)
+
+    def _on_worker_finished(self):
+        worker = self.sender()
+        if worker is not self.worker:
+            return
+        interrupted = not self._disconnecting and self.control_state != "idle"
+        self.worker = None
+        worker.deleteLater()
+        self._disconnecting = False
+        self._invalidate_job()
+        self._stop_timer.stop()
+        self._pending_mode = None
+        self._active_geometry = None
+        self.mcs_display_frozen = True
+        self._set_run_state("idle")
+        self._finish_acquisition_timing()
+        self.refresh_ports()
+        self._set_connected(False)
+        self.status_frame_kind.setText("CONNECTION LOST · DATA RETAINED" if interrupted
+                                       else "DISCONNECTED · DATA RETAINED"
+                                       if self.mcs_latest_counts is not None or self.counter_times
+                                       else "DISCONNECTED")
+        self._show_status(
+            self._connection_error or ("Connection lost; hardware stop could not be confirmed"
+                                       if interrupted else "Disconnected"),
+            "warning",
+        )
+        if self._closing:
+            QTimer.singleShot(0, self.close)
+
+    def _on_serial_frame(self, counts, metadata):
+        if self.sender() is self.worker and self.connected and not self._disconnecting:
+            self.handle_frame(counts, metadata)
 
     def _set_connected(self, connected):
-        self.connect_button.setText("Disconnect" if connected else "Connect")
-        self.connect_button.setEnabled(connected or self.port_combo.count() > 0)
-        self.port_combo.setEnabled(not connected)
-        self.refresh_button.setEnabled(not connected)
-        for widget in (self.configure_button, self.run_button, self.external_button,
-                       self.stop_button,
-                       self.single_button, self.quick_run_button,
-                       self.quick_stop_button, self.quick_clear_button):
-            widget.setEnabled(connected)
-        if self.instrument_mode == "counter" or self.self_test_check.isChecked():
-            self.single_button.setEnabled(False)
-        self.connection_badge.setText("●  CONNECTED" if connected else "●  DISCONNECTED")
-        self.connection_badge.setProperty("connected", connected)
+        self.connected = bool(connected)
+        self.connect_button.setText(
+            "Disconnecting…" if self._disconnecting else
+            "Disconnect" if self.connected else
+            "Cancel connection" if self.worker is not None else "Connect"
+        )
+        self.connect_button.setEnabled(not self._disconnecting and
+                                       (self.worker is not None or self.port_combo.count() > 0))
+        self.port_combo.setEnabled(self.worker is None)
+        self.refresh_button.setEnabled(self.worker is None)
+        badge = ("DISCONNECTING" if self._disconnecting else "CONNECTED" if self.connected else
+                 "CONNECTING" if self.worker is not None else "DISCONNECTED")
+        self.connection_badge.setText(f"●  {badge}")
+        self.connection_badge.setProperty("connected", self.connected)
         self.connection_badge.style().unpolish(self.connection_badge)
         self.connection_badge.style().polish(self.connection_badge)
-        has_data = (
-            bool(self.counter_times)
-            if self.instrument_mode == "counter"
-            else self.latest_counts is not None
-        )
+        self._refresh_controls()
+
+    def _refresh_controls(self):
+        usable = self.connected and not self._disconnecting and not self._closing
+        idle = self.control_state == "idle"
+        self.layout_button.setEnabled(self.control_state == "idle" or self._front_active)
+        counter = self.instrument_mode == "counter"
+        self_test = self.self_test_check.isChecked()
+        for widget in (self.configure_button, self.run_button, self.quick_run_button):
+            widget.setEnabled(usable and idle)
+        self.external_button.setEnabled(usable and idle and not counter and not self_test)
+        self.single_button.setEnabled(usable and self.control_state == "running" and
+                                      not counter and not self_test)
+        stop_allowed = usable and self.control_state in ("preparing", "running")
+        for widget in (self.stop_button, self.quick_stop_button):
+            widget.setEnabled(stop_allowed)
+        for widget in (self.reset_button, self.quick_clear_button):
+            widget.setEnabled(idle and (usable or counter))
+        has_data = bool(self.counter_times) if counter else self.mcs_latest_counts is not None
         self.save_csv_button.setEnabled(has_data)
         self.save_plot_button.setEnabled(has_data)
-        self.reset_button.setEnabled(connected)
+        self.mcs_setup_fields.setEnabled(idle)
+        self.counter_setup_fields.setEnabled(idle)
+        for widget in (self.self_test_check, self.counter_self_test_check,
+                       self.internal_signal_check, self.clock_frequency_apply_button,
+                       self.clock_frequency_reset_button):
+            widget.setEnabled(idle)
+        self.max_passes_spin.setEnabled(idle and not counter and not self_test
+                                        and not self.unlimited_passes_check.isChecked())
 
     def send(self, command):
-        if self.worker is None:
+        if not self.connected or self.worker is None or self._disconnecting or self._closing:
             self._show_status("Connect to the Teensy first", "warning")
             return False
         self.worker.send_command(command)
@@ -2035,8 +2343,8 @@ class OpenMCSWindow(QMainWindow):
         return rate if math.isfinite(rate) and rate > 0.0 else None
 
     def _update_acquisition_timing(self):
-        self._apply_layout_custom_texts()
-        if self.acquisition_started_at is None:
+        self._apply_front_styles()
+        if self.acquisition_started_at is None or self.instrument_mode == "counter":
             self.acquisition_elapsed.setText("—")
             self.acquisition_pass_rate.setText("—")
             self.acquisition_count_rate.setText("—")
@@ -2085,7 +2393,15 @@ class OpenMCSWindow(QMainWindow):
             else "Waiting for data"
         )
 
-        if self.acquisition_target_passes is None:
+        if self.control_state == "draining":
+            remaining_text = "Waiting for final frame"
+            finish_text = "—"
+        elif not self.acquisition_running:
+            complete = (self.acquisition_target_passes is not None and
+                        current_passes >= self.acquisition_target_passes)
+            remaining_text = "Complete" if complete else "Stopped"
+            finish_text = "—"
+        elif self.acquisition_target_passes is None:
             remaining_text = "Continuous"
             finish_text = "Continuous"
         else:
@@ -2356,7 +2672,11 @@ class OpenMCSWindow(QMainWindow):
 
             # Controls are hidden at application startup and become visible only
             # when they are placed into the Setup dialog.
-            layout.addWidget(self.acquisition_group)
+            setup_scroll = QScrollArea(dialog)
+            setup_scroll.setWidgetResizable(True)
+            setup_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            setup_scroll.setWidget(self.acquisition_group)
+            layout.addWidget(setup_scroll, 1)
             self.acquisition_group.setVisible(True)
 
             close_row = QHBoxLayout()
@@ -2374,271 +2694,296 @@ class OpenMCSWindow(QMainWindow):
             dialog.closeEvent = setup_close_event
             self._acquisition_dialog = dialog
 
+        self._position_acquisition_dialog(self._acquisition_dialog)
         self._acquisition_dialog.show()
         self._acquisition_dialog.raise_()
         self._acquisition_dialog.activateWindow()
 
-    def _apply_trigger_edge(self, _index=None):
-        """Configure only the FPGA H2 edge detector; Teensy stimulus is unchanged."""
-        edge = self.trigger_edge_combo.currentData() or "r"
-        if self.worker is not None:
-            self.send(f"q {'d' if edge == 'f' else 'u'}")
+    def _set_calibration_visible(self, visible):
+        self.calibration_group.setVisible(visible)
+        self.calibration_toggle_button.setText("Clock calibration ▾" if visible else "Clock calibration ▸")
+        dialog = getattr(self, "_acquisition_dialog", None)
+        if dialog is not None and dialog.isVisible():
+            QTimer.singleShot(0, lambda: self._position_acquisition_dialog(dialog))
+
+    def _position_acquisition_dialog(self, dialog):
+        """Keep Setup centered over its owner and within the owner's screen."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
+        dialog.ensurePolished()
+        self.acquisition_group.layout().activate()
+        desired_height = self.acquisition_group.sizeHint().height() + 86
+        height = min(max(360, desired_height), max(360, available.height() - 80))
+        width = min(max(480, dialog.minimumWidth()), available.width() - 40)
+        dialog.resize(width, height)
+        center = self.frameGeometry().center()
+        x = max(available.left() + 12, min(center.x() - width // 2,
+                                         available.right() - width - 12))
+        y = max(available.top() + 12, min(center.y() - height // 2,
+                                        available.bottom() - height - 40))
+        dialog.move(x, y)
+
+    def _update_mode_layout(self, counter, self_test):
+        """Collapse unused fields and reflow the buttons without blank cells."""
+        self.acquisition_group.setTitle("Simple Counter setup" if counter else "MCS acquisition setup")
+        self.mcs_setup_fields.setVisible(not counter)
+        self.counter_setup_fields.setVisible(counter)
+        self.dwell_row.setVisible(not counter)
+        self.trigger_edge_label.setVisible(not counter)
+        self.trigger_edge_combo.setVisible(not counter)
+        self.selection_panel.setVisible(not counter)
+        self.test_passes_label.setVisible(not counter and self_test)
+        self.test_passes_spin.setVisible(not counter and self_test)
+        self.side_tabs.setTabEnabled(1, not counter)
+        self.side_tabs.setTabText(0, "Counter" if counter else "Status")
+        if counter:
+            self.side_tabs.setCurrentIndex(0)
+        # All buttons retain their original signals/slots.
+        grid = self.setup_run_layout
+        while grid.count():
+            grid.takeAt(0)
+        grid.addWidget(self.run_button, 0, 0)
+        grid.addWidget(self.stop_button, 0, 1)
+        row = 1
+        if not counter and not self_test:
+            grid.addWidget(self.external_button, row, 0)
+            grid.addWidget(self.single_button, row, 1)
+            row += 1
+        grid.addWidget(self.reset_button, row, 0, 1, 2)
+        self.external_button.setVisible(not counter and not self_test)
+        self.single_button.setVisible(not counter and not self_test)
+        # A mode change can substantially change the Setup dialog's size hint.
+        dialog = getattr(self, "_acquisition_dialog", None)
+        if dialog is not None and dialog.isVisible():
+            QTimer.singleShot(0, lambda: self._position_acquisition_dialog(dialog))
+        self.main_scroll_area.verticalScrollBar().setValue(0)
+
+    def _setup_edited(self, *_args):
+        if getattr(self, "_restoring_settings", True):
+            return
+        self._refresh_controls()
+        if self.control_state == "idle":
+            self._show_status("Setup edited · changes take effect on Apply or Start")
+
+    def _set_run_state(self, state):
+        self.control_state = state
+        self.acquisition_running = state == "running"
+        self._refresh_controls()
+
+    def _invalidate_job(self):
+        self._command_token += 1
+        self._job = None
 
     def configure_acquisition(self):
-        self._apply_trigger_edge()
-        if self.instrument_mode == "counter":
-            clocks, segments, actual_dwell = self._counter_timing()
-            self.counter_segments_per_point = segments
-            self.counter_segment_count = 0
-            self.counter_segment_signal_sum = 0
-            self.counter_segment_trigger_sum = 0
-            self.counter_segment_elapsed = 0.0
-            if self.send("p"):
-                self.send(f"c 1 {clocks}")
-                self.configured_signature = (1, clocks)
-                self._request_counter_baseline()
-                self._show_status(
-                    f"Counter prepared: {actual_dwell:,.6f} s displayed dwell"
-                    f" ({segments} FPGA segment{'s' if segments != 1 else ''}) · history preserved",
-                    "success",
-                )
-            return
-        if self.self_test_check.isChecked():
-            clocks = self._requested_dwell_cycles()
-            requested_signature = (self.bins_spin.value(), clocks)
-            if self.configured_signature == requested_signature:
-                self._show_status(
-                    "Self-test is already prepared with these settings; histogram preserved. Press Start.",
-                    "success",
-                )
-            elif self.send("p"):
-                self.send(f"c {self.bins_spin.value()} {clocks}")
-                self.configured_signature = requested_signature
-                self._show_status(
-                    f"Self-test prepared: target {self.test_passes_spin.value():,} total passes · {self.bins_spin.value():,} bins × {clocks:,} clocks "
-                    f"= {clocks * 1e9 / self._clock_hz():,.3f} ns/bin. "
-                    "Geometry changed; existing FPGA histogram is preserved. Press Start.",
-                    "success",
-                )
-            return
-        if not self._validate_mcs_timing():
-            return
-        clocks = self._requested_dwell_cycles()
-        requested_signature = (self.bins_spin.value(), clocks)
-        max_passes = 0 if self.unlimited_passes_check.isChecked() else self.max_passes_spin.value()
-
-        # CFG5 updates acquisition geometry without clearing histogram RAM or
-        # the accumulated pass counter. Explicit Clear is the only operation
-        # that erases the FPGA accumulation.
-        if self.configured_signature == requested_signature:
-            self.send(f"m {max_passes}")
-            self._show_status(
-                f"Configuration unchanged: {self.bins_spin.value():,} bins, "
-                f"{clocks:,} clocks ({clocks * 1e9 / self._clock_hz():,.3f} ns). "
-                "Existing FPGA histogram preserved.",
-                "success",
-            )
-        elif self.send("p"):
-            self.send(f"m {max_passes}")
-            self.send(f"c {self.bins_spin.value()} {clocks}")
-            self.configured_signature = requested_signature
-            self._show_status(
-                f"Configuration changed: {self.bins_spin.value():,} bins, {clocks:,} clocks "
-                f"({clocks * 1e9 / self._clock_hz():,.3f} ns). "
-                "Existing FPGA histogram preserved; new passes will accumulate on top.",
-                "success",
-            )
+        self._prepare_run("apply")
 
     def start_run(self):
-        if self.instrument_mode == "mcs" and self.self_test_check.isChecked():
-            clocks = self._requested_dwell_cycles()
-            requested_signature = (self.bins_spin.value(), clocks)
-            max_passes = self.test_passes_spin.value()
-            # The Teensy owns the conditional configuration decision. If this
-            # geometry is already active, "y" starts another physical test
-            # burst without clearing the FPGA histogram. A different geometry
-            # must be configured and therefore starts a new accumulation.
-            preserves_histogram = True
-            baseline_passes = self.accumulation_frames
-            # Program the absolute accumulated-pass target. The Teensy
-            # self-test remains continuous while the FPGA is armed/active.
-            self.send(f"m {max_passes}")
-            if self.send(f"y {clocks} {self.bins_spin.value()}"):
-                self.configured_signature = requested_signature
-                self.acquisition_running = True
-                self._begin_acquisition_timing(
-                    None if max_passes == 0 else max_passes,
-                    baseline_passes=baseline_passes,
-                )
-                limit_text = (
-                    "continuous" if max_passes == 0
-                    else f"target {max_passes:,} total passes"
-                )
-                self._show_status(
-                    f"Self-test running: {limit_text} · "
-                    f"histogram preserved · "
-                    f"{self.bins_spin.value():,} bins × {clocks:,} clocks "
-                    f"({clocks * 1e9 / self._clock_hz():,.3f} ns/bin); "
-                    "expected bins 4, 49, 499, 3,999…",
-                )
-            return
-        if self.instrument_mode == "counter":
-            clocks, segments, actual_dwell = self._counter_timing()
-            requested_signature = (1, clocks)
-            self.counter_segments_per_point = segments
-            self.counter_segment_count = 0
-            self.counter_segment_signal_sum = 0
-            self.counter_segment_trigger_sum = 0
-            self.counter_segment_elapsed = 0.0
-
-            # START MUST ONLY START.  A CFG5 transaction clears/reconfigures the
-            # FPGA and is intentionally kept out of the normal Start path.
-            # Configure once when the requested dwell has actually changed.
-            # Counter/MCS transitions are serialized deliberately.  CFG5 is a
-            # stop/config transaction in the FPGA; issuing K immediately behind it
-            # can race the stop/clear/config CDC and leave Counter producing zeros.
-            # Always STOP -> CONFIGURE -> short settle -> K when entering Counter.
-            if self._counter_start_pending:
-                return
-            self._counter_start_pending = True
-            if not self.send("p"):
-                self._counter_start_pending = False
-                return
-            self.send(f"c 1 {clocks}")
-            self.configured_signature = requested_signature
-            self.acquisition_running = False
-            self._show_status("Preparing simple counter and synchronizing FPGA mode…")
-
-            def finish_counter_start():
-                self._counter_start_pending = False
-                if self.instrument_mode != "counter" or self.worker is None:
-                    return
-                self.acquisition_running = True
-                self._begin_acquisition_timing(baseline_passes=0)
-                self._request_counter_baseline()
-                if self.send("k"):
-                    self._show_status(
-                        f"Dual-input counter running · {actual_dwell:,.6f} s dwell"
-                        f" · {segments} FPGA segment{'s' if segments != 1 else ''}/point",
-                        "success",
-                    )
-                else:
-                    self.acquisition_running = False
-                    self._finish_acquisition_timing()
-            QTimer.singleShot(100, finish_counter_start)
-            return
-        if not self._validate_mcs_timing():
-            return
-        frequency = self.trigger_spin.value()
-        requested_signature = (
-            self.bins_spin.value(), self._requested_dwell_cycles()
-        )
-        max_passes = 0 if self.unlimited_passes_check.isChecked() else self.max_passes_spin.value()
-        baseline_passes = int(self.accumulation_frames)
-
-        def finish_mcs_internal_start():
-            if self.instrument_mode != "mcs" or self.worker is None:
-                return
-            self.send(f"f {frequency}")
-            self.send(f"m {max_passes}")
-            if self.send("r"):
-                self.acquisition_running = True
-                self._begin_acquisition_timing(
-                    None if max_passes == 0 else max_passes,
-                    baseline_passes=baseline_passes
-                )
-                limit_text = "continuous" if max_passes == 0 else f"target {max_passes:,} total passes"
-                self._show_status(
-                    f"Internal trigger running at {frequency:,} Hz · {limit_text} · "
-                    f"{self.bins_spin.value():,} bins × {self._requested_dwell_cycles():,} clocks",
-                    "success"
-                )
-
-        # ALWAYS program the geometry shown in Setup before every MCS Start.
-        # Do not trust configured_signature here: it is GUI state and cannot prove
-        # what geometry is currently active inside the FPGA after reconnects, mode
-        # changes, resets, or power cycles.
-        if not self.send("p"):
-            return
-        self.send(f"c {self.bins_spin.value()} {self._requested_dwell_cycles()}")
-        self.configured_signature = requested_signature
-        self.acquisition_running = False
-        self._show_status(
-            f"Configuring FPGA: {self.bins_spin.value():,} bins × "
-            f"{self._requested_dwell_cycles():,} clocks before Start…"
-        )
-        QTimer.singleShot(300, finish_mcs_internal_start)
-
-    def _internal_signal_changed(self, enabled):
-        if self.worker is not None:
-            self.send(f"g {1 if enabled else 0}")
-        self._show_status(
-            f"Internal pin-9 signal {'ON' if enabled else 'OFF'}",
-            "success" if enabled else "info",
-        )
-
-    def stop_run(self):
-        if self.send("p"):
-            self.acquisition_running = False
-            # Ignore trailing preview blocks, but accept the coherent full
-            # frame published after the active pass and FIFO drain.
-            if self.instrument_mode == "mcs":
-                self.mcs_display_frozen = True
-            self._finish_acquisition_timing()
-            # A stopped counter is still a complete, exportable session.
-            has_counter_data = bool(self.counter_times)
-            if self.instrument_mode == "counter":
-                self.save_csv_button.setEnabled(has_counter_data)
-                self.save_plot_button.setEnabled(has_counter_data)
-                self.status_frame_kind.setText("COUNTER STOPPED")
-            else:
-                self.status_frame_kind.setText("WAITING FOR COMPLETED FRAME")
-            self._show_status(
-                "Counter stopped" if self.instrument_mode == "counter" else
-                "Stopped — waiting for completed final histogram"
-            )
+        kind = "counter" if self.instrument_mode == "counter" else (
+            "self-test" if self.self_test_check.isChecked() else "internal")
+        self._prepare_run(kind)
 
     def start_external(self):
-        if not self._validate_mcs_timing():
+        if self.instrument_mode != "mcs" or self.self_test_check.isChecked():
+            self._show_status("External Start is available in normal MCS mode", "warning")
             return
-        requested_signature = (
-            self.bins_spin.value(), self._requested_dwell_cycles()
-        )
-        max_passes = 0 if self.unlimited_passes_check.isChecked() else self.max_passes_spin.value()
-        baseline_passes = int(self.accumulation_frames)
+        self._prepare_run("external")
 
-        def finish_mcs_external_start():
-            if self.instrument_mode != "mcs" or self.worker is None:
+    def _prepare_run(self, kind):
+        if self._front_active:
+            self._show_status("Finish editing the front panel before starting", "warning")
+            return
+        if not self.connected or self.worker is None or self._disconnecting or self._closing:
+            self._show_status("Connect to the Teensy first", "warning")
+            return
+        if self.control_state != "idle":
+            self._show_status("Stop or wait for the current operation first", "warning")
+            return
+        counter = self.instrument_mode == "counter"
+        if counter:
+            clocks, segments, actual_dwell = self._counter_timing()
+            geometry = (1, clocks)
+            max_passes = 0
+            baseline = 0
+        else:
+            if not self._validate_mcs_timing():
                 return
-            self.send(f"m {max_passes}")
-            if self.send("e"):
-                self.acquisition_running = True
-                self._begin_acquisition_timing(
-                    None if max_passes == 0 else max_passes,
-                    baseline_passes=baseline_passes
-                )
-                limit_text = "continuous" if max_passes == 0 else f"target {max_passes:,} total passes"
-                self._show_status(
-                    f"FPGA armed for external triggers · {limit_text} · "
-                    f"{self.bins_spin.value():,} bins × {self._requested_dwell_cycles():,} clocks",
-                    "success"
-                )
-
-        # ALWAYS program the geometry shown in Setup before every external Start.
-        # configured_signature is only a GUI cache and is not authoritative FPGA state.
-        if not self.send("p"):
+            clocks = self._requested_dwell_cycles()
+            geometry = (self.bins_spin.value(), clocks)
+            segments, actual_dwell = 1, 0.0
+            max_passes = (self.test_passes_spin.value() if self.self_test_check.isChecked()
+                          else 0 if self.unlimited_passes_check.isChecked()
+                          else self.max_passes_spin.value())
+            baseline = int(self.mcs_accumulation_frames)
+        prior_dwell = self._histogram_dwell
+        if prior_dwell is None and self.mcs_latest_metadata is not None:
+            prior_dwell = int(self.mcs_latest_metadata["dwell_cycles"])
+        clear = (kind != "apply" and not counter and prior_dwell is not None and
+                 prior_dwell != clocks)
+        if kind != "apply" and max_passes and baseline >= max_passes and not clear:
+            self._show_status("Pass target already reached. Raise the target or clear accumulation.", "warning")
             return
-        self.send(f"c {self.bins_spin.value()} {self._requested_dwell_cycles()}")
-        self.configured_signature = requested_signature
-        self.acquisition_running = False
-        self._show_status(
-            f"Configuring FPGA: {self.bins_spin.value():,} bins × "
-            f"{self._requested_dwell_cycles():,} clocks before external Start…"
-        )
-        QTimer.singleShot(300, finish_mcs_external_start)
+
+        self._invalidate_job()
+        token = self._command_token
+        self._job = dict(kind=kind, geometry=geometry, segments=segments, dwell=actual_dwell,
+                         target=max_passes, baseline=0 if clear else baseline, clear=clear,
+                         stage="prepare", frequency=self.trigger_spin.value())
+        commands = ["p"]
+        if clear:
+            commands.append("z")
+        commands.extend((f"c {geometry[0]} {clocks}",
+                         f"q {'d' if self.trigger_edge_combo.currentData() == 'f' else 'u'}"))
+        # Apply is configuration only. A run enables its selected stimulus.
+        if kind == "apply":
+            commands.extend(("h 0", "g 0"))
+        else:
+            test = self.self_test_check.isChecked()
+            if test and kind != "self-test":
+                commands.extend(("g 0", "h 1"))
+            else:
+                # Disabling PWM can drive H4 low, so do it before applying
+                # the requested independent pin-9 setting.
+                commands.extend(("h 0", f"g {int(self.internal_signal_check.isChecked() and not test)}"))
+        self._set_run_state("preparing")
+        self.status_frame_kind.setText("PREPARING")
+        self._show_status("Preparing acquisition…" if not clear else
+                          "Dwell changed · clearing histogram and preparing acquisition…")
+        self.worker.send_commands(commands, token=token)
+
+    def _on_commands_written(self, token):
+        if self.sender() is self.worker:
+            self._advance_job(token)
+
+    def _advance_job(self, token):
+        if token != self._command_token or self._job is None or not self.connected or self._disconnecting:
+            return
+        job = self._job
+        if job["stage"] == "prepare":
+            if job["clear"]:
+                self.reset_histogram(silent=True, preserve_cps=True)
+            job["stage"] = "settle"
+            # This GUI does not consume an end-to-end setup acknowledgment.
+            # Start the settle delay only after the host writes setup.
+            QTimer.singleShot(300 if self.instrument_mode == "mcs" else 100,
+                              lambda: self._finish_prepare(token))
+        elif job["stage"] == "start":
+            # SerialWorker emits this before it emits any frames read afterward.
+            geometry = job["geometry"]
+            self._active_geometry = geometry
+            if job["kind"] == "counter":
+                self.counter_segments_per_point = job["segments"]
+                self._reset_counter_segments()
+                self._request_counter_baseline()
+            else:
+                self._histogram_dwell = geometry[1]
+            self._set_run_state("running")
+            self._begin_acquisition_timing(job["target"] or None, job["baseline"])
+            labels = {"counter": "Counter running", "self-test": "Self-test running",
+                      "internal": "Internal trigger running", "external": "Armed for external triggers"}
+            self.status_frame_kind.setText(labels[job["kind"]].upper())
+            self._show_status(labels[job["kind"]], "success")
+            self._job = None
+
+    def _finish_prepare(self, token):
+        if (token != self._command_token or self._job is None or not self.connected or
+                self._disconnecting or self._job["stage"] != "settle"):
+            return
+        job = self._job
+        kind = job["kind"]
+        geometry = job["geometry"]
+        if kind == "apply":
+            self._job = None
+            self._set_run_state("idle")
+            self.status_frame_kind.setText("SETUP SENT")
+            self._show_status("Setup sent · press Start when ready", "success")
+            return
+        job["stage"] = "start"
+        if kind == "counter":
+            commands = ("k",)
+        else:
+            commands = [f"m {job['target']}"]
+            if kind == "self-test":
+                commands.append(f"y {geometry[1]} {geometry[0]}")
+            elif kind == "internal":
+                commands.extend((f"f {job['frequency']}", "r"))
+            else:
+                commands.append("e")
+        self.worker.send_commands(commands, token=token)
+
+    def _internal_signal_changed(self, _enabled):
+        self._setup_edited()
+
+    def _reset_counter_segments(self):
+        self.counter_last_pass = 0
+        self.counter_segment_count = 0
+        self.counter_segment_signal_sum = 0
+        self.counter_segment_trigger_sum = 0
+        self.counter_segment_elapsed = 0.0
+
+    def stop_run(self):
+        if not self.connected or self.worker is None or self._disconnecting:
+            return
+        if self.control_state not in ("preparing", "running"):
+            return
+        running = self.control_state == "running"
+        # Start could already be on the wire even before its Qt callback arrives.
+        starting = self._job is not None and self._job["stage"] == "start"
+        if starting:
+            self._active_geometry = self._job["geometry"]
+            if self.instrument_mode == "mcs":
+                self._histogram_dwell = self._active_geometry[1]
+                self.mcs_clear_pending = False
+        self._invalidate_job()
+        if (running or starting) and self.instrument_mode == "mcs":
+            # Leave stimulus alone until the in-progress pass has finished.
+            self.worker.send_commands(("p",), replace=True)
+            self._begin_final_wait()
+        else:
+            self.worker.send_commands(("p", "h 0", "g 0"), replace=True)
+            self._reset_counter_segments()
+            self._set_run_state("idle")
+            self._finish_acquisition_timing()
+            self.status_frame_kind.setText("STOPPED")
+            self._show_status("Stop sent" if running else "Start canceled")
+
+    def _begin_final_wait(self):
+        self.mcs_display_frozen = True
+        self._set_run_state("draining")
+        self._finish_acquisition_timing()
+        bins, cycles = self._active_geometry or (1, 1)
+        # Allow one complete pass plus wire/bridge time. No frame is guaranteed
+        # when no trigger was accepted. Clamp to Qt's signed timer range.
+        wait_ms = min(2_000_000_000, math.ceil(1000 * (bins * cycles / self._clock_hz() + 2.0)))
+        self._stop_timer.start(wait_ms)
+        self.status_frame_kind.setText("WAITING FOR FINAL HISTOGRAM")
+        self._show_status("Waiting for the FPGA to finish and return the histogram")
+
+    def _stop_timeout(self):
+        if self.control_state != "draining":
+            return
+        self._complete_final_wait()
+        self.status_frame_kind.setText("NO FINAL FRAME · DATA RETAINED")
+        self._show_status("No final histogram arrived; retained data may be only a preview", "warning")
+
+    def _complete_final_wait(self):
+        self._stop_timer.stop()
+        if self.worker is not None and self.connected:
+            self.worker.send_commands(("h 0", "g 0"))
+        self.mcs_display_frozen = True
+        self._set_run_state("idle")
+        self._finish_acquisition_timing()
+        mode, self._pending_mode = self._pending_mode, None
+        if mode is not None:
+            # Finish rendering the final frame before replacing the view.
+            token = self._command_token
+            QTimer.singleShot(0, lambda: self._set_mode(mode)
+                              if token == self._command_token and self.control_state == "idle" else None)
 
     def single_trigger(self):
-        if self.send("t"):
+        if (self.control_state == "running" and self.instrument_mode == "mcs"
+                and not self.self_test_check.isChecked() and self.send("t")):
             self._show_status("Single test trigger requested")
 
     def _capture_mode_view(self, mode):
@@ -2672,17 +3017,43 @@ class OpenMCSWindow(QMainWindow):
     def _set_mode(self, mode):
         mode = mode if mode in ("mcs", "counter") else "mcs"
         old_mode = self.instrument_mode
+        if mode == old_mode and self.control_state in ("preparing", "running"):
+            return
+        if mode != old_mode and self.control_state in ("preparing", "running"):
+            self.stop_run()
+        if self.control_state == "draining":
+            self._pending_mode = mode if mode != old_mode else None
+            self.mcs_mode_button.setChecked(old_mode == "mcs")
+            self.counter_mode_button.setChecked(old_mode == "counter")
+            if self._pending_mode:
+                self._show_status("Mode change queued until the final MCS histogram arrives")
+            return
         if mode != old_mode:
+            self._leave_front_panel_mode()
             self._capture_mode_view(old_mode)
-            if self.acquisition_running:
-                self.stop_run()
-            # Mode changes never clear either GUI data set and never change Test Mode.
+            self._active_geometry = None
+            self.acquisition_started_at = None
+            self.acquisition_stopped_at = None
         self.instrument_mode = mode
         self.mcs_mode_button.setChecked(mode == "mcs")
         self.counter_mode_button.setChecked(mode == "counter")
         self._mode_changed()
         if mode != old_mode:
-            QTimer.singleShot(0, lambda mode=mode: self._restore_mode_view(mode))
+            if not self._restoring_settings:
+                self._load_active_front_panel()
+            if not self.connected:
+                self.status_frame_kind.setText("DISCONNECTED")
+            elif mode == "counter":
+                self.status_frame_kind.setText("COUNTER HISTORY" if self.counter_times else "COUNTER READY")
+            elif self.mcs_latest_metadata is None:
+                self.status_frame_kind.setText("MCS READY")
+            elif self.mcs_latest_metadata.get("atomic_final"):
+                self.status_frame_kind.setText("COMPLETED MCS HISTOGRAM")
+            else:
+                self.status_frame_kind.setText("RETAINED MCS PREVIEW")
+            QTimer.singleShot(0, lambda: self._restore_mode_view(mode)
+                              if self.instrument_mode == mode else None)
+        self._update_acquisition_timing()
 
     def _toggle_self_test(self):
         # Test mode is global, not an MCS-only mode.
@@ -2690,15 +3061,14 @@ class OpenMCSWindow(QMainWindow):
 
     def _set_shared_self_test(self, enabled, source):
         other = self.counter_self_test_check if source is self.self_test_check else self.self_test_check
+        if self.control_state != "idle":
+            with QSignalBlocker(source):
+                source.setChecked(other.isChecked())
+            return
         with QSignalBlocker(other):
             other.setChecked(bool(enabled))
-        if self.worker is not None:
-            self.send(f"h {1 if enabled else 0}")
-            self._show_status(
-                f"Continuous self-test signals {'enabled' if enabled else 'disabled'}",
-                "success" if enabled else "info",
-            )
         self._mode_changed()
+        self._setup_edited()
 
     def _self_test_setting_changed(self, enabled):
         self._set_shared_self_test(enabled, self.self_test_check)
@@ -2707,7 +3077,6 @@ class OpenMCSWindow(QMainWindow):
         self._set_shared_self_test(enabled, self.counter_self_test_check)
 
     def _mode_changed(self):
-        self._cancel_live_preview()
         counter = self.instrument_mode == "counter"
         self_test = self.self_test_check.isChecked()
         self.x_axis_combo.setEnabled(not counter)
@@ -2742,8 +3111,8 @@ class OpenMCSWindow(QMainWindow):
         self.plot_rate_check.setVisible(not counter)
         self.clear_rate_button.setVisible(not counter)
         self.trace_color_button.setVisible(not counter)
-        self.calibration_group.setVisible(True)
-        self.overview.setVisible(not counter)
+        self.calibration_group.setVisible(self.calibration_toggle_button.isChecked())
+        self._position_overview()
         self.roi_enable_check.setVisible(not counter)
         self.difference_button.setVisible(not counter)
         self.reference_button.setVisible(not counter)
@@ -2766,7 +3135,7 @@ class OpenMCSWindow(QMainWindow):
         )
         self.internal_signal_check.setToolTip(
             "Generate the test pulse signal counted on FPGA H4"
-            if counter else "Continuously generate the signal on Teensy pin 9"
+            if counter else "Use a Teensy pin 9 signal on the next Start"
         )
         self.trigger_label.setVisible(not counter and not self_test)
         self.trigger_spin.setVisible(not counter and not self_test)
@@ -2791,7 +3160,7 @@ class OpenMCSWindow(QMainWindow):
         self.quick_clear_button.setText("Clear session" if counter else "Clear")
         self.reset_button.setText("Clear session" if counter else "Clear accumulation")
         self.quick_clear_button.setToolTip(
-            "Delete the displayed counter session and clear the FPGA (Ctrl+L)"
+            "Clear the displayed Counter session only (Ctrl+L)"
             if counter else "Clear FPGA accumulation (Ctrl+L)"
         )
         if counter:
@@ -2806,14 +3175,15 @@ class OpenMCSWindow(QMainWindow):
             self.difference_plot.setVisible(False)
             self.plot.setLabel("bottom", "Elapsed time", units="s")
             self.plot.getAxis("bottom").enableAutoSIPrefix(True)
-            self.plot.setLimits(xMin=0.0, yMin=0.0)
-            self.counter_trigger_view.setLimits(yMin=0.0)
+            counter_xmax = max(self.counter_times[-1], 1e-9) if self.counter_times else None
+            self.plot.setLimits(xMin=0.0, xMax=counter_xmax, yMin=0.0)
+            self.counter_trigger_view.setLimits(xMin=0.0, xMax=counter_xmax, yMin=0.0)
             self.plot.getAxis("left").setWidth(92)
             self.counter_trigger_axis.setWidth(92)
             self.plot.getAxis("left").enableAutoSIPrefix(True)
             self.counter_trigger_axis.enableAutoSIPrefix(True)
             self.plot.setLabel(
-                "left", "Signal input (H4)", units="cps",
+                "left", "Signal", units="cps",
                 color=self.counter_signal_color,
             )
             self.plot.getAxis("left").setTextPen(self.counter_signal_color)
@@ -2856,7 +3226,7 @@ class OpenMCSWindow(QMainWindow):
             self.curve.setPen(pg.mkPen(self.trace_color, width=1.25))
             self.plot.setClipToView(True)
             self.plot.setDownsampling(auto=True, mode="peak")
-            self.plot.setLimits(xMin=-0.8, yMin=0.0)
+            self.plot.setLimits(xMin=-0.8, xMax=None, yMin=0.0)
             self.plot.setLabel("left", "Counts")
             theme_axis_color = (
                 "#526579" if self.theme_combo.currentData() == "light" else MUTED
@@ -2886,6 +3256,8 @@ class OpenMCSWindow(QMainWindow):
                 )
                 step_x, step_y = histogram_step_xy(x_values, selected_counts)
                 self.curve.setData(step_x, step_y)
+                if step_x.size >= 2 and step_x[-1] > step_x[0]:
+                    self.plot.setLimits(xMin=float(step_x[0]), xMax=float(step_x[-1]))
                 self.plot_title.setText("Self-test" if self_test else "Histogram")
                 self._update_frame_stats()
             else:
@@ -2896,7 +3268,7 @@ class OpenMCSWindow(QMainWindow):
                     self.curve.setData([], [])
                     self.plot_title.setText("Histogram — waiting for data")
             self._show_status(
-                "Self-test enabled · click Prepare self-test, then Start self-test · expected bins 4, 49, 499, 3,999"
+                "Self-test selected · press Start · expected bins 4, 49, 499, 3,999"
                 if self_test else "Triggered MCS selected"
             )
         has_mode_data = (
@@ -2905,21 +3277,89 @@ class OpenMCSWindow(QMainWindow):
         )
         self.save_csv_button.setEnabled(has_mode_data)
         self.save_plot_button.setEnabled(has_mode_data)
-        for widget in getattr(self, "_layout_named_widgets", {}).values():
-            if bool(widget.property("layoutUserHidden")):
-                widget.setVisible(False)
+        self._update_mode_layout(counter, self_test)
+        self._refresh_controls()
+        self._update_front_canvas_size()
+        self._apply_front_styles()
+        if self._front_active:
+            self._refresh_front_selection()
 
-    def _position_overview(self):
-        """Place the layout-independent overlay near the upper-right of OpenMCS."""
-        if not hasattr(self, "overview"):
+    def _overview_workspace_bounds(self):
+        viewport = self.main_scroll_area.viewport()
+        return QRect(viewport.mapTo(self, QPoint(0, 0)), viewport.size()).adjusted(8, 8, -8, -8)
+
+    def _overview_plot_bounds(self):
+        # Used for the default anchor and for converting the old plot-only setting.
+        return QRect(self.plot.mapTo(self, QPoint(0, 0)), self.plot.size()).intersected(
+            self._overview_workspace_bounds()).adjusted(4, 4, -4, -4)
+
+    def _restore_overview_preferences(self):
+        for version in (5, 4, 3):
+            try:
+                x, y, w, h = (float(value) for value in json.loads(
+                    self.settings.value(f"layout/overview_v{version}", "[]", str)))
+                if not all(math.isfinite(v) for v in (x, y, w, h)):
+                    continue
+                w, h = max(180, min(3000, round(w))), max(120, min(3000, round(h)))
+                if version == 5:
+                    self._overview_preference = (max(0.0, min(1.0, x)),
+                                                 max(0.0, min(1.0, y)), w, h)
+                else:
+                    self._legacy_overview_preference = (version, x, y, w, h)
+                return
+            except (ValueError, TypeError, OverflowError):
+                continue
+
+    def _remember_overview_position(self):
+        bounds = self._overview_workspace_bounds()
+        if not bounds.isValid():
             return
-        if self.overview.width() < 180 or self.overview.height() < 120:
-            self.overview.resize(320, 190)
-        # Only choose an initial position once; user movement is preserved.
-        if self.overview.pos().x() == 0 and self.overview.pos().y() == 0:
-            x = max(20, self.width() - self.overview.width() - 390)
-            y = 150
-            self.overview.move(x, y)
+        w, h = self.overview.width(), self.overview.height()
+        self._overview_preference = self._relative_overview_position(
+            bounds, self.overview.x() - bounds.left(), self.overview.y() - bounds.top(), w, h
+        )
+        self._legacy_overview_preference = None
+        self.settings.setValue("layout/overview_v5", json.dumps(self._overview_preference))
+        self.settings.sync()
+        self._position_overview()
+
+    def _relative_overview_position(self, bounds, x, y, w, h):
+        """Measure the drop point along the space the inset can travel."""
+        old_x, old_y, _, _ = self._overview_preference or (1.0, 0.0, 320, 190)
+        dx, dy = bounds.width() - w, bounds.height() - h
+        return (max(0.0, min(1.0, x / dx)) if dx > 0 else old_x,
+                max(0.0, min(1.0, y / dy)) if dy > 0 else old_y, w, h)
+
+    def _position_overview(self, *_args):
+        """Honor a saved workspace position; never reposition on an active gesture."""
+        if not hasattr(self, "_overview_preference") or self.overview.is_interacting():
+            return
+        bounds = self._overview_workspace_bounds()
+        if (self.instrument_mode != "mcs" or self._front_active or self.plot_frame.isHidden()
+                or self.plot.isHidden()
+                or bounds.width() < self.overview.minimumWidth()
+                or bounds.height() < self.overview.minimumHeight()):
+            self.overview.hide()
+            return
+        preference = self._overview_preference
+        if preference is None:
+            plot = self._overview_plot_bounds()
+            if not plot.isValid():
+                plot = bounds
+            legacy = self._legacy_overview_preference
+            version, x, y, w, h = legacy or (3, 1.0, 0.0, 320, 190)
+            if version == 3:
+                x = plot.left() - bounds.left() + round(max(0.0, min(1.0, x)) * max(0, plot.width() - w))
+                y = plot.top() - bounds.top() + round(max(0.0, min(1.0, y)) * max(0, plot.height() - h))
+            preference = self._relative_overview_position(bounds, x, y, w, h)
+            if legacy is not None and self.isVisible():
+                self._overview_preference = preference
+                self._legacy_overview_preference = None
+                self.settings.setValue("layout/overview_v5", json.dumps(preference))
+        x, y, w, h = preference
+        self.overview.resize(min(w, bounds.width()), min(h, bounds.height()))
+        self.overview.move(bounds.left() + round(x * max(0, bounds.width() - self.overview.width())),
+                           bounds.top() + round(y * max(0, bounds.height() - self.overview.height())))
         self.overview.raise_()
         self.overview.show()
 
@@ -2932,229 +3372,604 @@ class OpenMCSWindow(QMainWindow):
         half_width = max((xmax - xmin) * 0.5, 1e-15)
         view.setXRange(x - half_width, x + half_width, padding=0.0)
 
-    def _initialize_layout_editor_model(self):
-        """Register user-editable controls and their compact default layout."""
-        self._layout_zones = {
-            "Header buttons": (self.header_actions_layout, [
-                self.setup_button, self.layout_button, self.shortcuts_button,
-                self.theme_combo, self.help_button,
-            ]),
-            "Connection bar": (self.connection_layout, [
-                self.instrument_label, self.port_combo, self.refresh_button,
-                self.auto_connect_check, self.connect_button,
-            ]),
-            "Save bar": (self.save_layout, [
-                self.save_to_label, self.save_directory_edit,
-                self.browse_save_directory_button, self.run_name_label,
-                self.run_name_edit, self.data_settings_button,
-                self.save_image_check, self.save_data_button,
-            ]),
-            "Plot heading": (self.title_toolbar, [
-                self.plot_title, self.roi_enable_check, self.difference_button,
-                self.reference_button, self.clear_reference_button,
-            ]),
-            "Plot controls": (self.plot_toolbar, [
-                self.quick_run_button, self.quick_stop_button,
-                self.quick_clear_button, self.auto_y_check, self.log_y_check,
-                self.counter_signal_check, self.counter_signal_color_button,
-                self.counter_trigger_check, self.counter_trigger_color_button,
-                self.plot_rate_check, self.clear_rate_button,
-                self.trace_color_button, self.save_csv_button,
-                self.save_plot_button,
-            ]),
-        }
-        self._layout_default_zones = {
-            name: list(data[1]) for name, data in self._layout_zones.items()
-        }
-        named = {
-            "Application title": self.app_title_label,
-            "Application subtitle": self.app_subtitle_label,
-            "Mode selector": self.header_actions.parentWidget().findChild(QFrame, "ModeSwitch"),
-            "Connection status": self.connection_badge,
-            "Connection panel": self.connection_bar,
-            "Save panel": self.save_bar,
-            "Main plot panel": self.plot_frame,
-            "Status and ROI panel": self.side_tabs,
-            "Highlighted-section panel": self.selection_panel,
-            "Histogram plot": self.plot,
-            "Count-rate plot": self.rate_plot,
-            "Spectrum overview": self.overview,
-            "Acquisition status group": self.frame_group,
-            "Counter status group": self.counter_status_group,
-            "Bottom status bar": self.statusBar(),
-        }
-        for zone_name, (_layout, widgets) in self._layout_zones.items():
-            for index, widget in enumerate(widgets):
-                if widget not in named.values():
-                    label = self._layout_widget_text(widget) or f"item {index + 1}"
-                    named[f"{zone_name}: {label}"] = widget
-        editable_types = (
-            QLabel, QPushButton, QCheckBox, QComboBox, QLineEdit,
-            QSpinBox, QDoubleSpinBox, QGroupBox, QTabWidget, QFrame,
+    def _init_front_panel(self, root):
+        self.front_panel = root
+        self._front_active = False
+        self._front_selected = None
+        self._front_selection = []
+        self._front_groups = []
+        self._front_gesture = None
+        self._front_slots = {}
+        self._front_profile_mode = None
+        self._front_default_splitters = None
+        self._front_styles = {}
+        self._front_base_styles = {}
+        self._front_applied_styles = {}
+        self._front_base_text = {}
+        self._front_root_minimum = root.minimumSize()
+        # Panels keep their normal internal layout when moved. Common controls
+        # and captions can also be lifted out and positioned independently.
+        self._front_panels = (
+            "connection_bar", "save_bar", "selection_panel", "plot_frame", "side_tabs",
+            "vertical_plot_splitter",
         )
-        for attribute, widget in sorted(vars(self).items()):
-            if (isinstance(widget, editable_types)
-                    and widget not in named.values()
-                    and widget is not self.centralWidget()):
-                named[attribute.replace("_", " ").title()] = widget
-        self._layout_named_widgets = {
-            name: widget for name, widget in named.items() if widget is not None
-        }
-        self._layout_default_properties = {}
-        for name, widget in self._layout_named_widgets.items():
-            self._layout_default_properties[name] = {
-                "text": self._layout_widget_text(widget),
-                "visible": widget.isVisible(),
-                "minimum": (widget.minimumWidth(), widget.minimumHeight()),
-                "maximum": (widget.maximumWidth(), widget.maximumHeight()),
-            }
+        self._front_controls = (
+            "app_title_label", "app_subtitle_label", "setup_button", "shortcuts_button", "theme_combo", "help_button", "instrument_label",
+            "port_combo", "refresh_button", "auto_connect_check", "connect_button",
+            "save_to_label", "save_directory_edit", "browse_save_directory_button",
+            "run_name_label", "run_name_edit", "data_settings_button", "save_image_check",
+            "save_data_button", "plot_title", "quick_run_button", "quick_stop_button",
+            "quick_clear_button", "auto_y_check", "log_y_check", "counter_signal_check",
+            "counter_signal_color_button", "counter_trigger_check", "counter_trigger_color_button",
+            "plot_rate_check", "clear_rate_button", "trace_color_button", "roi_enable_check",
+            "difference_button", "reference_button", "clear_reference_button", "save_csv_button",
+            "save_plot_button",
+        )
+        self._front_items = {key: getattr(self, key) for key in self._front_panels + self._front_controls}
+        # Keep live numeric readouts and forms in their own tabs. Their styling
+        # is editable without detaching data from its mode-specific panel.
+        for key, widget in list(vars(self).items()):
+            if isinstance(widget, (QLabel, QGroupBox)) and self.side_tabs.isAncestorOf(widget):
+                self._front_items[key] = widget
+        self._front_keys = {widget: key for key, widget in self._front_items.items()}
+        self._front_outline = FrontPanelOutline(root)
+        self._front_edit_bar = QToolBar("Front panel editor", self)
+        self._front_edit_bar.setMovable(False)
+        self._front_edit_bar.setFloatable(False)
+        self._front_edit_bar.addAction("Reset this mode", self._reset_front_panel)
+        self._front_edit_bar.addAction("Done", self._toggle_front_panel)
+        self._front_edit_bar.addSeparator()
+        self._front_group_action = self._front_edit_bar.addAction("Group", self._group_front_selection)
+        self._front_group_action.setToolTip("Shift-click to select several items, then group them")
+        self._front_ungroup_action = self._front_edit_bar.addAction("Ungroup", self._ungroup_front_selection)
+        self._front_edit_bar.addSeparator()
+        self._front_edit_bar.addWidget(QLabel(" Font size: "))
+        self._front_font_size = QSpinBox()
+        self._front_font_size.setRange(6, 96)
+        self._front_font_size.setSuffix(" pt")
+        self._front_font_size.setKeyboardTracking(False)
+        self._front_font_size.setToolTip("Apply a font size to all selected items")
+        self._front_edit_bar.addWidget(self._front_font_size)
+        self._front_font_size.valueChanged.connect(self._set_front_selection_font)
+        self._front_default_font_action = self._front_edit_bar.addAction(
+            "Default font", lambda: self._set_front_selection_font(0))
+        self._front_profile_label = QLabel()
+        self._front_edit_bar.addWidget(self._front_profile_label)
+        self._refresh_front_selection()
+        self._central_shell_layout.insertWidget(1, self._front_edit_bar)
+        self._front_edit_bar.hide()
 
-    @staticmethod
-    def _layout_widget_text(widget):
+    def _toggle_front_panel(self):
+        if not self._front_active and self.control_state != "idle":
+            self._show_status("Stop acquisition before editing the front panel", "warning")
+            return
+        self._front_active = not self._front_active
+        self._front_edit_bar.setVisible(self._front_active)
+        self.layout_button.setText("Done editing" if self._front_active else "Edit front panel")
+        app = QApplication.instance()
+        if self._front_active:
+            focus = QApplication.focusWidget()
+            if focus is not None and self.front_panel.isAncestorOf(focus):
+                focus.clearFocus()
+            app.installEventFilter(self)
+        else:
+            app.removeEventFilter(self)
+            if self._front_gesture is not None:
+                self.front_panel.releaseMouse()
+                self._front_gesture = None
+            self._select_front_item(None)
+            self._save_front_panel()
+        self._refresh_controls()
+        self._position_overview()
+
+    def _front_pick(self, watched, whole_panel=False):
+        widget = watched if isinstance(watched, QWidget) else None
+        first_panel = None
+        while widget is not None and widget is not self.front_panel:
+            key = self._front_keys.get(widget)
+            if key:
+                if not whole_panel:
+                    return key
+                if key in self._front_panels:
+                    if key != "vertical_plot_splitter":
+                        return key
+                    first_panel = key
+            widget = widget.parentWidget()
+        return first_panel
+
+    def _front_rect(self, key):
+        widget = self._front_items[key]
+        return QRect(widget.mapTo(self.front_panel, QPoint()), widget.size())
+
+    def _front_group_for(self, key):
+        return next((group for group in self._front_groups if key in group), (key,))
+
+    def _select_front_item(self, key, extend=False):
+        if key is None:
+            self._front_selection = []
+        else:
+            members = list(self._front_group_for(key))
+            if extend:
+                if all(member in self._front_selection for member in members):
+                    self._front_selection = [k for k in self._front_selection if k not in members]
+                else:
+                    self._front_selection = list(dict.fromkeys(self._front_selection + members))
+            else:
+                self._front_selection = members
+        self._refresh_front_selection()
+
+    def _front_movable(self, key):
+        return key in self._front_panels or key in self._front_controls
+
+    def _refresh_front_selection(self):
+        selection = self._front_selection
+        self._front_selected = selection[0] if selection else None
+        grouped = bool(selection) and any(k in g for g in self._front_groups for k in selection)
+        movable = [k for k in selection if self._front_movable(k)]
+        can_group = (len(movable) > 1 and len(movable) == len(selection)
+                     and set(movable) != set(self._front_group_for(movable[0])))
+        self._front_group_action.setEnabled(can_group)
+        self._front_ungroup_action.setEnabled(grouped)
+        self._front_font_size.setEnabled(bool(selection))
+        self._front_default_font_action.setEnabled(bool(selection))
+        with QSignalBlocker(self._front_font_size):
+            if selection:
+                key = selection[0]
+                size = self._front_styles.get(key, {}).get("size", 0)
+                current = round(self._front_items[key].font().pointSizeF())
+                self._front_font_size.setValue(size or (current if current > 0 else 10))
+        self._paint_front_selection()
+
+    def _paint_front_selection(self):
+        keys = [k for k in self._front_selection if self._front_items[k].isVisible()]
+        if not keys or not self._front_active:
+            self._front_outline.hide()
+            return
+        rects = [self._front_rect(k) for k in keys]
+        bounds = QRect(rects[0])
+        for rect in rects[1:]:
+            bounds = bounds.united(rect)
+        bounds.adjust(-5, -5, 5, 5)
+        self._front_outline.members = tuple(rect.translated(-bounds.topLeft())
+                                            for rect in rects) if len(rects) > 1 else ()
+        self._front_outline.resizable = len(self._front_selection) == 1 and self._front_movable(keys[0])
+        self._front_outline.setGeometry(bounds)
+        self._front_outline.raise_()
+        self._front_outline.show()
+        self._front_outline.update()
+
+    def _group_front_selection(self):
+        group = tuple(self._front_selection)
+        if len(group) < 2 or not all(self._front_movable(k) for k in group):
+            return
+        self._front_groups = [g for g in self._front_groups if set(g).isdisjoint(group)]
+        self._front_groups.append(group)
+        self._refresh_front_selection()
+        self._save_front_panel()
+
+    def _ungroup_front_selection(self):
+        self._front_groups = [g for g in self._front_groups if set(g).isdisjoint(self._front_selection)]
+        self._front_selection = self._front_selection[:1]
+        self._refresh_front_selection()
+        self._save_front_panel()
+
+    def _set_front_selection_font(self, size):
+        if not self._front_active:
+            return
+        for key in self._front_selection:
+            self._front_styles.setdefault(key, {})["size"] = size
+        self._apply_front_styles()
+        self._update_front_canvas_size()
+        self._refresh_front_selection()
+        self._save_front_panel()
+
+    def _front_move_roots(self):
+        selection = [k for k in self._front_selection
+                     if self._front_movable(k) and
+                     (self._front_items[k].isVisible() or k in self._front_slots)]
+        # A child of another selected widget already moves with its parent.
+        return [key for key in selection if not any(
+            self._front_items[other].isAncestorOf(self._front_items[key])
+            for other in selection if key != other)]
+
+    def _detach_front_item(self, key):
+        if key in self._front_slots:
+            return True
+        widget = self._front_items[key]
+        parent = widget.parentWidget()
+        if parent is None:
+            return False
+        rect = self._front_rect(key)
+        hidden = widget.isHidden()
+        # Construct the placeholder without a parent: QSplitter auto-adds
+        # direct children, which would make replaceWidget reject it.
+        placeholder = QWidget()
+        placeholder.setSizePolicy(widget.sizePolicy())
+        if key not in self._front_panels:
+            placeholder.setFixedSize(widget.size())
+            placeholder.setVisible(not hidden)
+        if isinstance(parent, QSplitter):
+            index = parent.indexOf(widget)
+            if index < 0:
+                placeholder.deleteLater()
+                return False
+            sizes = parent.sizes()
+            parent.replaceWidget(index, placeholder)
+            parent.setSizes(sizes)
+            slot = (parent, placeholder, index)
+        else:
+            layout = parent.layout()
+            old_item = layout.replaceWidget(widget, placeholder) if layout is not None else None
+            if old_item is None:
+                placeholder.deleteLater()
+                return False
+            slot = (parent, placeholder, None)
+        self._front_slots[key] = slot
+        widget.setParent(self.front_panel)
+        widget.setGeometry(rect)
+        widget.setVisible(not hidden)
+        widget.raise_()
+        return True
+
+    def _restore_front_item_geometry(self, key):
+        slot = self._front_slots.pop(key, None)
+        if slot is None:
+            return
+        parent, placeholder, index = slot
+        widget = self._front_items[key]
+        hidden = widget.isHidden()
+        if index is None:
+            parent.layout().replaceWidget(placeholder, widget)
+        else:
+            parent.replaceWidget(index, widget)
+        placeholder.hide()
+        placeholder.deleteLater()
+        widget.setVisible(not hidden)
+
+    def _front_gesture_rect(self, rect, handle, delta, widget):
+        dx, dy = delta.x(), delta.y()
+        if not handle:
+            rect.moveTo(max(0, min(12000, rect.x() + dx)),
+                        max(0, min(12000, rect.y() + dy)))
+            return rect
+        min_w = max(widget.minimumWidth(), widget.minimumSizeHint().width(), 64)
+        min_h = max(widget.minimumHeight(), widget.minimumSizeHint().height(), 24)
+        if "w" in handle:
+            rect.setLeft(max(0, min(rect.left() + dx, rect.right() - min_w + 1)))
+        if "e" in handle:
+            rect.setRight(max(rect.left() + min_w - 1, min(16000, rect.right() + dx)))
+        if "n" in handle:
+            rect.setTop(max(0, min(rect.top() + dy, rect.bottom() - min_h + 1)))
+        if "s" in handle:
+            rect.setBottom(max(rect.top() + min_h - 1, min(16000, rect.bottom() + dy)))
+        return rect
+
+    def _front_mouse_event(self, watched, event):
+        kind = event.type()
+        if kind not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
+                        QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            return False
+        if self._front_gesture is not None and kind in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease):
+            origin, starts, handle, moved = self._front_gesture
+            point = event.globalPosition().toPoint()
+            delta = point - origin
+            if moved or delta.manhattanLength() >= QApplication.startDragDistance():
+                starts = {key: rect for key, rect in starts.items() if self._detach_front_item(key)}
+                if starts:
+                    moved = True
+                    self._front_gesture = (origin, starts, handle, moved)
+                    if not handle:
+                        # Clamp the translation as a unit so members keep their spacing.
+                        min_x, max_x = min(r.x() for r in starts.values()), max(r.x() for r in starts.values())
+                        min_y, max_y = min(r.y() for r in starts.values()), max(r.y() for r in starts.values())
+                        delta = QPoint(max(-min_x, min(delta.x(), 12000 - max_x)),
+                                       max(-min_y, min(delta.y(), 12000 - max_y)))
+                    for key, rect in starts.items():
+                        widget = self._front_items[key]
+                        widget.setGeometry(self._front_gesture_rect(QRect(rect), handle, delta, widget))
+                        widget.raise_()
+                    self._paint_front_selection()
+            if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                self._front_gesture = None
+                self.front_panel.releaseMouse()
+                if moved:
+                    for key in starts:
+                        self._front_slots[key] = self._front_slots.pop(key)
+                    self._update_front_canvas_size()
+                    self._save_front_panel()
+            return True
+        if not isinstance(watched, QWidget) or not (
+                watched is self.front_panel or self.front_panel.isAncestorOf(watched)):
+            return False
+        if watched is self.layout_button or self.layout_button.isAncestorOf(watched):
+            return False
+        if kind not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            return False
+        if event.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            return False
+        point = event.globalPosition().toPoint()
+        handle = self._front_outline.handle_at(self.front_panel.mapFromGlobal(point))
+        key = self._front_selected if handle else self._front_pick(
+            watched, bool(event.modifiers() & Qt.KeyboardModifier.AltModifier))
+        if not key:
+            self._select_front_item(None)
+            return True
+        if kind == QEvent.Type.MouseButtonDblClick or event.button() == Qt.MouseButton.RightButton:
+            if key not in self._front_selection:
+                self._select_front_item(key)
+            self._edit_front_appearance(key)
+        elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self._select_front_item(key, extend=True)
+        else:
+            if key not in self._front_selection:
+                self._select_front_item(key)
+            starts = {member: self._front_rect(member) for member in self._front_move_roots()}
+            if starts and self._front_movable(key):
+                self._front_gesture = (point, starts, handle, False)
+                self.front_panel.grabMouse()
+        return True
+
+    def _update_front_canvas_size(self):
+        width = self._front_root_minimum.width()
+        height = self._front_root_minimum.height()
+        for key in self._front_slots:
+            widget = self._front_items[key]
+            if not widget.isHidden():
+                width = max(width, widget.geometry().right() + 18)
+                height = max(height, widget.geometry().bottom() + 18)
+        self.front_panel.setMinimumSize(width, height)
+
+    def _front_text_access(self, key, widget):
         if isinstance(widget, QGroupBox):
-            return widget.title()
-        if hasattr(widget, "text") and callable(widget.text):
-            return widget.text()
-        return ""
-
-    @staticmethod
-    def _set_layout_widget_text(widget, text):
-        if isinstance(widget, QGroupBox):
-            widget.setTitle(text)
-        elif hasattr(widget, "setText") and callable(widget.setText):
-            widget.setText(text)
-
-    def _zone_for_widget(self, widget):
-        for name, (_layout, widgets) in self._layout_zones.items():
-            if widget in widgets:
-                return name
+            return widget.title, widget.setTitle
+        # Numeric values and connection state are supplied by the instrument.
+        if key.startswith(("frame_", "counter_stat_", "acquisition_", "metric_")) or key in (
+                "connect_button", "roi_detail"):
+            return None
+        if isinstance(widget, (QLabel, QPushButton, QCheckBox)):
+            return widget.text, widget.setText
         return None
 
-    def _rebuild_layout_zone(self, zone_name):
-        layout, widgets = self._layout_zones[zone_name]
-        while layout.count():
-            layout.takeAt(0)
-        for index, widget in enumerate(widgets):
-            stretch = 0
-            if zone_name == "Connection bar" and widget is self.port_combo:
-                stretch = 1
-            elif zone_name == "Save bar" and widget is self.save_directory_edit:
-                stretch = 2
-            elif zone_name == "Save bar" and widget is self.run_name_edit:
-                stretch = 1
-            elif zone_name == "Plot heading" and widget is self.plot_title:
-                stretch = 1
-            layout.addWidget(widget, stretch)
-            if zone_name == "Plot controls" and widget is self.quick_clear_button:
-                layout.addStretch(1)
-
-    def _save_layout_customization(self):
-        reverse = {widget: name for name, widget in self._layout_named_widgets.items()}
-        payload = {
-            "zones": {
-                zone: [reverse[widget] for widget in widgets if widget in reverse]
-                for zone, (_layout, widgets) in self._layout_zones.items()
-            },
-            "properties": {
-                name: {
-                    "text": (widget.property("layoutCustomText")
-                             if bool(widget.property("layoutTextEdited")) else None),
-                    "hidden": bool(widget.property("layoutUserHidden")),
-                    "width": 0 if widget.maximumWidth() >= 16777215 else widget.maximumWidth(),
-                    "height": 0 if widget.maximumHeight() >= 16777215 else widget.maximumHeight(),
-                }
-                for name, widget in self._layout_named_widgets.items()
-            },
-        }
-        self.settings.setValue("layout/customization_v1", json.dumps(payload))
-
-    def _restore_layout_customization(self):
-        raw = self.settings.value("layout/customization_v1", "", str)
-        if not raw:
+    def _edit_front_appearance(self, key):
+        widget = self._front_items[key]
+        access = self._front_text_access(key, widget)
+        custom = dict(self._front_styles.get(key, {}))
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Appearance · " + key.replace("_", " ").title())
+        form = QFormLayout(dialog)
+        text_edit = QLineEdit(custom.get("text", access[0]() if access else ""))
+        if access is not None:
+            form.addRow("Text", text_edit)
+        size = QSpinBox()
+        size.setRange(0, 96)
+        size.setSpecialValueText("Theme default")
+        size.setSuffix(" pt")
+        size.setValue(custom.get("size", 0))
+        form.addRow("Font size", size)
+        color = QColor(custom.get("color", ""))
+        color_button = QPushButton(color.name() if color.isValid() else "Theme default")
+        def choose_color():
+            nonlocal color
+            chosen = QColorDialog.getColor(color if color.isValid() else widget.palette().windowText().color(),
+                                           dialog, "Text color")
+            if chosen.isValid():
+                color = chosen
+                color_button.setText(color.name())
+        def clear_color():
+            nonlocal color
+            color = QColor()
+            color_button.setText("Theme default")
+        color_button.clicked.connect(choose_color)
+        default_color = QPushButton("Use default")
+        default_color.clicked.connect(clear_color)
+        color_row = QHBoxLayout()
+        color_row.addWidget(color_button, 1)
+        color_row.addWidget(default_color)
+        form.addRow("Text color", color_row)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        reset = buttons.addButton("Restore this item", QDialogButtonBox.ButtonRole.ResetRole)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        def reset_item():
+            self._reset_front_item(key)
+            self._update_front_canvas_size()
+            self._refresh_front_selection()
+            self._save_front_panel()
+            dialog.reject()
+        reset.clicked.connect(reset_item)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        if access is not None and text_edit.text() != access[0]():
+            custom["text"] = text_edit.text()
+        custom["size"] = size.value()
+        custom["color"] = color.name() if color.isValid() else ""
+        self._front_styles[key] = custom
+        self._apply_front_styles()
+        self._refresh_front_selection()
+        self._save_front_panel()
+
+    def _apply_front_styles(self):
+        for key, custom in self._front_styles.items():
+            widget = self._front_items[key]
+            access = self._front_text_access(key, widget)
+            if access is not None and "text" in custom and access[0]() != custom["text"]:
+                self._front_base_text[key] = access[0]()
+                access[1](custom["text"])
+            current = widget.styleSheet()
+            if current != self._front_applied_styles.get(key):
+                self._front_base_styles[key] = current
+            declarations = []
+            if custom.get("size"):
+                declarations.append(f"font-size:{custom['size']}pt;")
+            if custom.get("color"):
+                declarations.append(f"color:{custom['color']};")
+            base = self._front_base_styles.get(key, "")
+            # A local stylesheet takes precedence over the application theme.
+            # Keep existing hover/border/button-color rules intact.
+            style = base
+            if declarations:
+                widget.setProperty("frontAppearance", True)
+                if base and "{" not in base:
+                    style = "QWidget {" + base + "}"
+                style += '\nQWidget[frontAppearance="true"] {' + "".join(declarations) + "}"
+            if current != style:
+                widget.setStyleSheet(style)
+            self._front_applied_styles[key] = style
+
+    def _reset_front_item(self, key):
+        self._restore_front_item_geometry(key)
+        widget = self._front_items[key]
+        access = self._front_text_access(key, widget)
+        if access is not None and key in self._front_base_text:
+            access[1](self._front_base_text.pop(key))
+        if key in self._front_base_styles:
+            widget.setStyleSheet(self._front_base_styles.pop(key))
+        self._front_applied_styles.pop(key, None)
+        self._front_styles.pop(key, None)
+
+    def _front_profile_key(self, mode):
+        return f"layout/front_panel_v2/{mode}"
+
+    def _front_splitters(self):
+        return {name: getattr(self, name) for name in (
+            "workspace_splitter", "vertical_plot_splitter", "plot_splitter")}
+
+    def _front_splitter_states(self):
+        return {name: bytes(splitter.saveState()).hex()
+                for name, splitter in self._front_splitters().items()}
+
+    def _restore_front_splitters(self, saved):
+        if not isinstance(saved, dict):
+            saved = {}
+        defaults = self._front_default_splitters or {}
+        for name, splitter in self._front_splitters().items():
+            for state in (saved.get(name), defaults.get(name)):
+                if not isinstance(state, str):
+                    continue
+                try:
+                    if splitter.restoreState(QByteArray(bytes.fromhex(state))):
+                        break
+                except ValueError:
+                    continue
+
+    def _clear_front_panel_edits(self):
+        if self._front_gesture is not None:
+            self._front_gesture = None
+            self.front_panel.releaseMouse()
+        self._front_groups.clear()
+        for key in reversed(tuple(dict.fromkeys((*self._front_slots, *self._front_styles)))):
+            self._reset_front_item(key)
+        self._select_front_item(None)
+        self._update_front_canvas_size()
+
+    def _leave_front_panel_mode(self):
+        if self._front_profile_mode is None:
+            return
+        self._save_front_panel()
+        self._clear_front_panel_edits()
+        self._front_profile_mode = None
+
+    def _reset_front_panel(self):
+        self._clear_front_panel_edits()
+        self._restore_front_splitters({})
+        self._save_front_panel()
+        self._show_status(f"Default {'MCS' if self.instrument_mode == 'mcs' else 'Counter'} panel restored")
+
+    def _save_front_panel(self):
+        if getattr(self, "_front_profile_mode", None) != self.instrument_mode:
+            return
+        data = {"items": [[key, list(self._front_items[key].geometry().getRect())]
+                          for key in self._front_slots], "appearance": self._front_styles,
+                "groups": self._front_groups, "splitters": self._front_splitter_states()}
+        self.settings.setValue(self._front_profile_key(self.instrument_mode), json.dumps(data))
+        self.settings.sync()
+
+    def _load_active_front_panel(self):
+        mode = self.instrument_mode
+        if self._front_profile_mode == mode:
+            return
+        if self._front_default_splitters is None:
+            self._front_default_splitters = self._front_splitter_states()
+        self._front_profile_mode = mode
+        self._front_profile_label.setText(
+            f"  {'MCS' if mode == 'mcs' else 'Counter'} layout · Shift-click to select more items")
+        data = self._read_front_panel_json(self._front_profile_key(mode))
+        if not self.settings.value("layout/front_panel_v2_migrated", False, bool):
+            # The old shared layout belongs to the mode selected on first launch.
+            # Leave the other mode at its defaults.
+            if not data:
+                data = self._read_front_panel_json("layout/front_panel_v1")
+                legacy = {}
+                for name in self._front_splitters():
+                    state = self.settings.value(f"layout/{name}_visual_v2")
+                    if isinstance(state, QByteArray):
+                        legacy[name] = bytes(state).hex()
+                if legacy:
+                    data["splitters"] = legacy
+            self.settings.setValue("layout/front_panel_v2_migrated", True)
+            self._restore_front_panel(data)
+            self._save_front_panel()
+        else:
+            self._restore_front_panel(data)
+        self._refresh_front_selection()
+        self._position_overview()
+
+    def _read_front_panel_json(self, key):
         try:
-            payload = json.loads(raw)
-            assigned = set()
-            for zone, names in payload.get("zones", {}).items():
-                if zone not in self._layout_zones:
-                    continue
-                widgets = [self._layout_named_widgets[name] for name in names
-                           if name in self._layout_named_widgets]
-                self._layout_zones[zone] = (self._layout_zones[zone][0], widgets)
-                assigned.update(widgets)
-            # Do not lose a control if an older/custom layout record omitted it.
-            for zone, defaults in self._layout_default_zones.items():
-                for widget in defaults:
-                    if widget not in assigned and not any(
-                            widget in data[1] for data in self._layout_zones.values()):
-                        self._layout_zones[zone][1].append(widget)
-            for zone in self._layout_zones:
-                self._rebuild_layout_zone(zone)
-            for name, values in payload.get("properties", {}).items():
-                widget = self._layout_named_widgets.get(name)
-                if widget is None:
-                    continue
-                saved_text = values.get("text")
-                if saved_text is not None:
-                    self._set_layout_widget_text(widget, saved_text)
-                    widget.setProperty("layoutTextEdited", True)
-                    widget.setProperty("layoutCustomText", saved_text)
-                width = max(0, int(values.get("width", 0)))
-                height = max(0, int(values.get("height", 0)))
-                widget.setMinimumWidth(width)
-                widget.setMaximumWidth(width if width else 16777215)
-                widget.setMinimumHeight(height)
-                widget.setMaximumHeight(height if height else 16777215)
-                hidden = bool(values.get("hidden", False))
-                widget.setProperty("layoutUserHidden", hidden)
-                if hidden:
-                    widget.setVisible(False)
-        except (TypeError, ValueError, KeyError):
-            self.settings.remove("layout/customization_v1")
+            data = json.loads(self.settings.value(key, "{}", str))
+            return data if isinstance(data, dict) else {}
+        except (ValueError, TypeError):
+            return {}
 
-    def _apply_layout_custom_texts(self):
-        for widget in getattr(self, "_layout_named_widgets", {}).values():
-            if bool(widget.property("layoutTextEdited")):
-                custom = widget.property("layoutCustomText")
-                if custom is not None:
-                    self._set_layout_widget_text(widget, str(custom))
-
-    def _select_layout_widget(self, widget):
-        if widget is self._layout_selected_widget:
-            return
-        if isinstance(self._layout_selected_widget, QWidget):
-            self._layout_selected_widget.setStyleSheet(self._layout_selected_style)
-        self._layout_selected_widget = widget
-        # Plot insets are QGraphicsWidget objects, not QWidget objects. They
-        # support visibility and geometry, but not QWidget style sheets.
-        self._layout_selected_style = (
-            widget.styleSheet() if isinstance(widget, QWidget) else ""
-        )
-        if isinstance(widget, QWidget):
-            widget.setStyleSheet(
-                self._layout_selected_style + "; border: 2px dashed #ff2d78;"
-            )
-        if self._layout_editor is None:
-            return
-        name = next((key for key, value in self._layout_named_widgets.items()
-                     if value is widget), widget.objectName() or type(widget).__name__)
-        self._layout_editor_selected.setText(name)
-        text_value = self._layout_widget_text(widget)
-        self._layout_editor_text.setText(text_value)
-        self._layout_editor_text.setEnabled(bool(text_value) or hasattr(widget, "setText"))
-        self._layout_editor_visible.setChecked(widget.isVisible())
-        self._layout_editor_width.setValue(
-            0 if widget.minimumWidth() == 0 and widget.maximumWidth() >= 16777215
-            else widget.width()
-        )
-        self._layout_editor_height.setValue(
-            0 if widget.minimumHeight() == 0 and widget.maximumHeight() >= 16777215
-            else widget.height()
-        )
-        zone = self._zone_for_widget(widget)
-        self._layout_editor_zone.setCurrentText(zone or "Not in a movable bar")
+    def _restore_front_panel(self, data):
+        self._restore_front_splitters(data.get("splitters"))
+        for item in data.get("items", []) if isinstance(data.get("items"), list) else []:
+            if not isinstance(item, list) or len(item) != 2:
+                continue
+            key, rect = item
+            if (not isinstance(key, str) or key not in self._front_panels + self._front_controls
+                    or not isinstance(rect, list) or len(rect) != 4
+                    or not all(type(v) is int and 0 <= v <= 16000 for v in rect)
+                    or min(rect[2:]) <= 0):
+                continue
+            if self._detach_front_item(key):
+                self._front_items[key].setGeometry(QRect(*rect))
+                self._front_items[key].raise_()
+        groups = data.get("groups")
+        used = set()
+        if isinstance(groups, list):
+            for group in groups:
+                if not isinstance(group, list):
+                    continue
+                members = tuple(dict.fromkeys(k for k in group
+                                              if isinstance(k, str) and self._front_movable(k)
+                                              and k not in used))
+                if len(members) >= 2:
+                    self._front_groups.append(members)
+                    used.update(members)
+        styles = data.get("appearance")
+        if isinstance(styles, dict):
+            for key, custom in styles.items():
+                if key not in self._front_items or not isinstance(custom, dict):
+                    continue
+                size, color, caption = custom.get("size"), custom.get("color"), custom.get("text")
+                self._front_styles[key] = {
+                    "size": size if type(size) is int and 0 < size <= 96 else 0,
+                    "color": color if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color) else "",
+                }
+                if isinstance(caption, str):
+                    self._front_styles[key]["text"] = caption
+        self._apply_front_styles()
+        self._update_front_canvas_size()
 
     def eventFilter(self, watched, event):
+        if watched is getattr(self, "save_notice", None) and event.type() == QEvent.Type.Resize:
+            self._fit_save_notification()
+        if (hasattr(self, "main_scroll_area") and watched is self.main_scroll_area.viewport()
+                and event.type() == QEvent.Type.Resize):
+            QTimer.singleShot(0, self._position_overview)
         if (event.type() == QEvent.Type.Wheel and
                 watched in getattr(self, "_page_scroll_wheel_targets", ())):
             scrollbar = self.main_scroll_area.verticalScrollBar()
@@ -3167,191 +3982,20 @@ class OpenMCSWindow(QMainWindow):
             scrollbar.setValue(scrollbar.value() - int(round(movement)))
             event.accept()
             return True
-        if (self._layout_edit_active and event.type() == QEvent.Type.MouseButtonPress
-                and isinstance(watched, QWidget)):
-            if self._layout_editor is not None and (
-                    watched is self._layout_editor or self._layout_editor.isAncestorOf(watched)):
-                return super().eventFilter(watched, event)
-            candidate = watched
-            registered = set(self._layout_named_widgets.values())
-            while candidate is not None and candidate not in registered:
-                candidate = candidate.parentWidget()
-            if candidate in registered:
-                self._select_layout_widget(candidate)
+        if getattr(self, "_front_active", False):
+            if (event.type() in (QEvent.Type.ContextMenu, QEvent.Type.KeyPress,
+                                 QEvent.Type.KeyRelease, QEvent.Type.Wheel)
+                    and isinstance(watched, QWidget) and self.front_panel.isAncestorOf(watched)
+                    and watched is not self.layout_button):
+                if event.type() == QEvent.Type.Wheel:
+                    bar = self.main_scroll_area.verticalScrollBar()
+                    movement = event.pixelDelta().y() or round(
+                        event.angleDelta().y() / 120 * max(20, bar.singleStep() * 3))
+                    bar.setValue(bar.value() - movement)
+                return True
+            if self._front_mouse_event(watched, event):
                 return True
         return super().eventFilter(watched, event)
-
-    def _show_layout_editor(self):
-        if self._layout_editor is not None:
-            self._layout_editor.show()
-            self._layout_editor.raise_()
-            self._layout_editor.activateWindow()
-            return
-        dialog = QDialog(self)
-        self._layout_editor = dialog
-        dialog.setModal(False)
-        dialog.setWindowTitle("Edit layout")
-        dialog.resize(500, 520)
-        layout = QVBoxLayout(dialog)
-        help_label = QLabel(
-            "Click any highlighted-capable part of the main window, or select it "
-            "below. Edit its text, visibility, size, order, or control-bar location. "
-            "Buttons and fields in the five movable bars can be transferred between "
-            "bars. Drag the plot separators and the spectrum overview directly."
-        )
-        help_label.setWordWrap(True)
-        layout.addWidget(help_label)
-        picker = QComboBox()
-        picker.addItem("Select an element…", "")
-        for name in self._layout_named_widgets:
-            picker.addItem(name, name)
-        layout.addWidget(picker)
-        self._layout_editor_selected = QLabel("No element selected")
-        self._layout_editor_selected.setObjectName("SectionTitle")
-        layout.addWidget(self._layout_editor_selected)
-        form = QFormLayout()
-        self._layout_editor_text = QLineEdit()
-        self._layout_editor_visible = QCheckBox("Visible")
-        self._layout_editor_width = QSpinBox()
-        self._layout_editor_width.setRange(0, 4000)
-        self._layout_editor_width.setSpecialValueText("Automatic")
-        self._layout_editor_height = QSpinBox()
-        self._layout_editor_height.setRange(0, 2500)
-        self._layout_editor_height.setSpecialValueText("Automatic")
-        self._layout_editor_zone = QComboBox()
-        self._layout_editor_zone.addItem("Not in a movable bar")
-        self._layout_editor_zone.addItems(list(self._layout_zones))
-        form.addRow("Text", self._layout_editor_text)
-        form.addRow("Visibility", self._layout_editor_visible)
-        form.addRow("Width", self._layout_editor_width)
-        form.addRow("Height", self._layout_editor_height)
-        form.addRow("Move to", self._layout_editor_zone)
-        layout.addLayout(form)
-        apply_button = QPushButton("Apply selected properties")
-        move_row = QHBoxLayout()
-        previous_button = QPushButton("Move left / up")
-        next_button = QPushButton("Move right / down")
-        move_area_button = QPushButton("Move to selected bar")
-        move_row.addWidget(previous_button)
-        move_row.addWidget(next_button)
-        move_row.addWidget(move_area_button)
-        layout.addWidget(apply_button)
-        layout.addLayout(move_row)
-        reset = QPushButton("Reset layout")
-        close = QPushButton("Done")
-        buttons = QHBoxLayout()
-        buttons.addWidget(reset)
-        buttons.addStretch(1)
-        buttons.addWidget(close)
-        layout.addStretch(1)
-        layout.addLayout(buttons)
-
-        def pick_element(_index):
-            name = picker.currentData()
-            if name:
-                self._select_layout_widget(self._layout_named_widgets[name])
-
-        def apply_properties():
-            widget = self._layout_selected_widget
-            if widget is None:
-                return
-            self._set_layout_widget_text(widget, self._layout_editor_text.text())
-            widget.setProperty("layoutTextEdited", True)
-            widget.setProperty("layoutCustomText", self._layout_editor_text.text())
-            visible = self._layout_editor_visible.isChecked()
-            widget.setProperty("layoutUserHidden", not visible)
-            widget.setVisible(visible)
-            width = self._layout_editor_width.value()
-            height = self._layout_editor_height.value()
-            widget.setMinimumWidth(width)
-            widget.setMaximumWidth(width if width else 16777215)
-            widget.setMinimumHeight(height)
-            widget.setMaximumHeight(height if height else 16777215)
-
-        def shift_selected(step):
-            widget = self._layout_selected_widget
-            zone = self._zone_for_widget(widget)
-            if zone is None:
-                return
-            widgets = self._layout_zones[zone][1]
-            index = widgets.index(widget)
-            target = max(0, min(len(widgets) - 1, index + step))
-            if target != index:
-                widgets.insert(target, widgets.pop(index))
-                self._rebuild_layout_zone(zone)
-
-        def move_to_zone():
-            widget = self._layout_selected_widget
-            destination = self._layout_editor_zone.currentText()
-            if widget is None or destination not in self._layout_zones:
-                return
-            source = self._zone_for_widget(widget)
-            if source is None:
-                self._show_status(
-                    "That element can be resized or hidden, but only control-bar items can move between bars",
-                    "warning",
-                )
-                return
-            self._layout_zones[source][1].remove(widget)
-            self._rebuild_layout_zone(source)
-            self._layout_zones[destination][1].append(widget)
-            self._rebuild_layout_zone(destination)
-            self._layout_editor_zone.setCurrentText(destination)
-
-        def reset_layout():
-            # Reset is authoritative: remove persisted customization now so a
-            # crash or forced close cannot resurrect the previous layout.
-            self.settings.remove("layout/customization_v1")
-            self.settings.remove("layout/workspace_splitter")
-            self.settings.remove("layout/vertical_plot_splitter")
-            self.settings.remove("layout/plot_splitter")
-            for name, widgets in self._layout_default_zones.items():
-                self._layout_zones[name] = (
-                    self._layout_zones[name][0], list(widgets)
-                )
-                self._rebuild_layout_zone(name)
-            for name, properties in self._layout_default_properties.items():
-                widget = self._layout_named_widgets[name]
-                self._set_layout_widget_text(widget, properties["text"])
-                widget.setMinimumSize(*properties["minimum"])
-                widget.setMaximumSize(*properties["maximum"])
-                widget.setProperty("layoutUserHidden", False)
-                widget.setProperty("layoutTextEdited", False)
-                widget.setProperty("layoutCustomText", None)
-                widget.setVisible(bool(properties["visible"]))
-            for widget in (
-                self.connection_bar, self.save_bar, self.plot_frame,
-                self.side_tabs, self.selection_panel, self.statusBar(),
-                self.overview,
-            ):
-                widget.setVisible(True)
-            self.workspace_splitter.setSizes([1120, 400])
-            self.vertical_plot_splitter.setSizes([620, 180])
-            self.plot_splitter.setSizes([900, 300])
-            self.overview.resize(320, 190)
-            QTimer.singleShot(0, self._position_overview)
-            self._mode_changed()
-
-        def editor_finished(_result=0):
-            if isinstance(self._layout_selected_widget, QWidget):
-                self._layout_selected_widget.setStyleSheet(self._layout_selected_style)
-            self._layout_selected_widget = None
-            self._layout_edit_active = False
-            QApplication.instance().removeEventFilter(self)
-            self._save_layout_customization()
-            self._layout_editor = None
-
-        picker.currentIndexChanged.connect(pick_element)
-        apply_button.clicked.connect(apply_properties)
-        previous_button.clicked.connect(lambda: shift_selected(-1))
-        next_button.clicked.connect(lambda: shift_selected(1))
-        move_area_button.clicked.connect(move_to_zone)
-        reset.clicked.connect(reset_layout)
-        close.clicked.connect(dialog.accept)
-        dialog.finished.connect(editor_finished)
-        self._layout_edit_active = True
-        QApplication.instance().installEventFilter(self)
-        dialog.show()
 
     def _update_overview_data(self, x_values, counts):
         if self.instrument_mode != "mcs" or len(x_values) == 0:
@@ -3399,6 +4043,9 @@ class OpenMCSWindow(QMainWindow):
         )
 
     def _apply_clock_frequency(self):
+        if self.control_state != "idle":
+            self._show_status("Stop acquisition before changing clock calibration", "warning")
+            return
         old_clock = self._clock_hz()
         old_mcs_range = self.plot.getViewBox().viewRange()[0]
         self.clock_frequency_hz = self.clock_frequency_spin.value() * 1e6
@@ -3411,14 +4058,15 @@ class OpenMCSWindow(QMainWindow):
                 value * rate_scale for value in self.counter_trigger_cps
             ]
             self.counter_times = [value * time_scale for value in self.counter_times]
-            self.curve.setData(self.counter_times, self.counter_cps)
-            self.counter_trigger_curve.setData(
-                self.counter_times, self.counter_trigger_cps
-            )
-            self._update_counter_stats()
+            if self.instrument_mode == "counter":
+                self.curve.setData(self.counter_times, self.counter_cps)
+                self.counter_trigger_curve.setData(
+                    self.counter_times, self.counter_trigger_cps
+                )
+                self._update_counter_stats()
         self.settings.setValue("calibration/clock_hz", self.clock_frequency_hz)
         self._update_clock_status()
-        self._update_quantization()
+        self._mcs_limits_changed()
         if self.instrument_mode == "mcs" and self.latest_metadata is not None:
             self._x_axis_changed()
             if self.x_axis_mode == "time" and new_clock > 0:
@@ -3884,10 +4532,15 @@ class OpenMCSWindow(QMainWindow):
             self._mcs_x_values(np.arange(counts.size), metadata), counts
         )
 
-    def reset_histogram(self, _checked=False, silent=False):
-        self._cancel_live_preview()
+    def reset_histogram(self, _checked=False, silent=False, preserve_cps=False):
+        if self._front_active and not silent:
+            return
         if not silent:
-            self.send("z")
+            if self.control_state != "idle":
+                self._show_status("Stop acquisition before clearing", "warning")
+                return
+            if self.instrument_mode == "mcs" and not self.send("z"):
+                return
         if self.instrument_mode == "mcs":
             # Ignore any pre-clear preview/final frame already in the serial
             # pipeline. The next explicit Start begins the new zeroed session.
@@ -3896,12 +4549,13 @@ class OpenMCSWindow(QMainWindow):
         self.frame_rate_ema = 0.0
         if self.instrument_mode == "counter":
             self._clear_counter_history()
+            self._reset_counter_segments()
             self.latest_counts = None
             self.latest_metadata = None
-            self._set_connected(self.worker is not None)
+            self._refresh_controls()
             if not silent:
                 self._show_status(
-                    "Counter session cleared — waiting for a new FPGA baseline",
+                    "Counter session cleared · MCS histogram retained",
                     "success",
                 )
             return
@@ -3912,18 +4566,24 @@ class OpenMCSWindow(QMainWindow):
         self.mcs_accumulation_frames = 0
         self.accumulation_frames = 0
         self.accumulation_signature = None
-        self.mcs_rate_times.clear()
-        self.mcs_count_rates.clear()
-        self.mcs_pass_rates.clear()
-        self.mcs_rate_last_time = None
-        self.mcs_rate_last_total = None
-        self.mcs_rate_last_passes = None
-        self.mcs_rate_started = None
-        self.mcs_rate_fit_samples.clear()
-        self.mcs_rate_fit_signature = None
-        self.rate_curve.setData([], [])
+        self._histogram_dwell = None
+        if not preserve_cps:
+            self.mcs_rate_times.clear()
+            self.mcs_count_rates.clear()
+            self.mcs_pass_rates.clear()
+            self.mcs_rate_last_time = None
+            self.mcs_rate_last_total = None
+            self.mcs_rate_last_passes = None
+            self.mcs_rate_started = None
+            self.mcs_rate_fit_samples.clear()
+            self.mcs_rate_fit_signature = None
+            self.rate_curve.setData([], [])
         self.curve.setData([], [])
+        self.overview_curve.setData([], [])
+        self.overview_zoom.setRegion((0, 1))
         self.mcs_view_initialized = False
+        for _, label in self.status_fields.values():
+            label.setText("—")
         self.status_frame_kind.setText("NO DATA")
         self.highlight_region.setVisible(False)
         self.selection_info.setText(
@@ -3931,52 +4591,13 @@ class OpenMCSWindow(QMainWindow):
         )
         self.plot_title.setText("Histogram — waiting for data")
         self._clear_metrics()
-        self._set_connected(self.worker is not None)
+        self._refresh_controls()
         if not silent:
             self._show_status("FPGA accumulation clear requested", "success")
 
-    def _cancel_live_preview(self):
-        self.live_preview_timer.stop()
-        self._live_preview_metadata = None
-        self._live_preview_warning = False
-
-    def _render_live_preview(self):
-        metadata = self._live_preview_metadata
-        warning = self._live_preview_warning
-        self._live_preview_metadata = None
-        self._live_preview_warning = False
-        if (metadata is None or self.instrument_mode != "mcs" or
-                self.mcs_clear_pending or self.mcs_display_frozen or
-                self.latest_counts is None):
-            return
-        self._update_mcs_time_axis(metadata)
-        self._set_region_bounds(int(metadata["bin_count"]))
-        x_values = self._mcs_x_values(np.arange(int(metadata["bin_count"])), metadata)
-        step_x, step_y = histogram_step_xy(x_values, self.latest_counts)
-        self.curve.setData(step_x, step_y)
-        self._update_live_manual_autorange()
-        self._initialize_mcs_view_once(x_values, self.latest_counts)
-        self._update_overview_data(x_values, self.latest_counts)
-        self.plot_title.setText(
-            "Histogram"
-        )
-        self.status_frame_kind.setText(
-            f"LIVE · pass {int(metadata['pass_count']):,} · bins "
-            f"{int(metadata['block_start']):,}–"
-            f"{int(metadata['block_start']) + int(metadata['block_count']) - 1:,}"
-        )
-        self._update_roi_metrics()
-        self._update_highlighted_section()
-        self.save_csv_button.setEnabled(True)
-        self.save_plot_button.setEnabled(True)
-        self.reset_button.setEnabled(True)
-        self._show_status(
-            "Live display fell behind; acquisition is intact and the completed final frame will resynchronize it"
-            if warning else "Live preview updated",
-            "warning" if warning else "success",
-        )
-
     def handle_frame(self, counts, metadata):
+        if self.control_state not in ("running", "draining"):
+            return
         self.pass_number += 1
         if not metadata["total_ok"]:
             self.rejected_frames += 1
@@ -3991,6 +4612,13 @@ class OpenMCSWindow(QMainWindow):
         if frame_is_counter != (self.instrument_mode == "counter"):
             return
 
+        if self._active_geometry is not None:
+            bins, cycles = self._active_geometry
+            if metadata["dwell_cycles"] != cycles or (not frame_is_counter and metadata["bin_count"] != bins):
+                return
+        if frame_is_counter and self.control_state != "running":
+            return
+
         if self.instrument_mode == "mcs" and self.mcs_clear_pending:
             return
 
@@ -3999,10 +4627,6 @@ class OpenMCSWindow(QMainWindow):
         if self.instrument_mode == "mcs" and self.mcs_display_frozen:
             if metadata.get("live_block") or not metadata.get("atomic_final"):
                 return
-
-        if not metadata.get("live_block"):
-            # Full frames, including the authoritative final frame, paint now.
-            self._cancel_live_preview()
 
         if metadata.get("live_block"):
             # MCB1 contains absolute FPGA BRAM values for one committed range.
@@ -4019,20 +4643,43 @@ class OpenMCSWindow(QMainWindow):
                     self.mcs_latest_counts.size != total_bins or
                     self.accumulation_signature != signature):
                 self.mcs_latest_counts = np.zeros(total_bins, dtype=np.uint64)
-                self.latest_counts = np.zeros(total_bins, dtype=np.uint64)
-            self.mcs_latest_counts[start:start + length] = counts
-            self.latest_counts[start:start + length] = counts
+            self.mcs_latest_counts[start:start + length] = counts.astype(np.uint64)
+            self.latest_counts = self.mcs_latest_counts.copy()
             self.accumulation_signature = signature
-            self.configured_signature = (total_bins, metadata["dwell_cycles"])
             display_metadata = metadata.copy()
             display_metadata["pass_count"] = self.mcs_accumulation_frames
             self.latest_metadata = display_metadata
             self.mcs_latest_metadata = display_metadata.copy()
 
-            self._live_preview_metadata = metadata.copy()
-            self._live_preview_warning |= bool(metadata.get("live_stream_overflow"))
-            if not self.live_preview_timer.isActive():
-                self.live_preview_timer.start()
+            self._update_mcs_time_axis(display_metadata)
+            self._set_region_bounds(total_bins)
+            x_values = self._mcs_x_values(np.arange(total_bins), display_metadata)
+            step_x, step_y = histogram_step_xy(x_values, self.latest_counts)
+            self.curve.setData(step_x, step_y)
+            self._update_live_manual_autorange()
+            self._initialize_mcs_view_once(x_values, self.latest_counts)
+            self._update_overview_data(x_values, self.latest_counts)
+            self.plot_title.setText(
+                "Histogram"
+            )
+            self.status_frame_kind.setText(
+                f"LIVE · pass {int(metadata['pass_count']):,} · bins "
+                f"{start:,}–{start + length - 1:,}"
+            )
+            self._update_roi_metrics()
+            self._update_highlighted_section()
+            self.save_csv_button.setEnabled(True)
+            self.save_plot_button.setEnabled(True)
+            if metadata.get("live_stream_overflow"):
+                self._show_status(
+                    "Live display fell behind; acquisition is intact and the completed final frame will resynchronize it",
+                    "warning",
+                )
+            else:
+                self._show_status(
+                    "Live preview updated",
+                    "success",
+                )
             return
 
         if self.instrument_mode == "counter":
@@ -4055,8 +4702,7 @@ class OpenMCSWindow(QMainWindow):
             if self.counter_last_pass > 0:
                 sample_step = sample_number - self.counter_last_pass
                 if sample_step <= 0:
-                    # Clear/reconfigure restarted the sample numbering.
-                    sample_step = 1
+                    return
                 elif sample_step > 1:
                     self._show_status(
                         f"Counter sample gap: expected {self.counter_last_pass + 1:,}, "
@@ -4136,9 +4782,6 @@ class OpenMCSWindow(QMainWindow):
         self.accumulation_signature = (
             metadata["bin_count"], metadata["dwell_cycles"], metadata["clock_hz"]
         )
-        self.configured_signature = (
-            metadata["bin_count"], metadata["dwell_cycles"]
-        )
         self.latest_metadata = metadata.copy()
         self.mcs_latest_counts = self.latest_counts.copy()
         self.mcs_latest_metadata = self.latest_metadata.copy()
@@ -4163,10 +4806,11 @@ class OpenMCSWindow(QMainWindow):
             cutoff = now - self.eta_window_seconds
             while len(self.eta_pass_samples) > 3 and self.eta_pass_samples[0][0] < cutoff:
                 self.eta_pass_samples.popleft()
-        if (self.acquisition_target_passes is not None and
-                self.accumulation_frames >= self.acquisition_target_passes):
-            self.acquisition_running = False
-            self._finish_acquisition_timing()
+        if metadata.get("atomic_final"):
+            self._complete_final_wait()
+        elif (self.control_state == "running" and self.acquisition_target_passes is not None
+              and self.accumulation_frames >= self.acquisition_target_passes):
+            self._begin_final_wait()
         self._update_acquisition_timing()
         self.frame_timestamps.append(now)
         while (len(self.frame_timestamps) > 2 and
@@ -4210,7 +4854,6 @@ class OpenMCSWindow(QMainWindow):
         self._update_highlighted_section()
         self.save_csv_button.setEnabled(True)
         self.save_plot_button.setEnabled(True)
-        self.reset_button.setEnabled(True)
         if metadata.get("trigger_queue_overflow"):
             self._show_status(
                 "Critical: FPGA trigger queue overflowed; acquisition data is incomplete",
@@ -5118,19 +5761,23 @@ class OpenMCSWindow(QMainWindow):
                     csv_path, png_path = candidate_csv, candidate_png
                     break
                 index += 1
+        written = []
         try:
             self._write_current_csv(csv_path)
+            written.append(csv_path)
             if save_image:
                 self._write_current_plot(png_path)
+                written.append(png_path)
         except Exception as error:
             QMessageBox.critical(self, "Save Data failed", str(error))
+            if written:
+                self._notify_saved_files(*written)
             return
 
         self.settings.setValue("data/save_directory", str(folder))
         self.settings.setValue("data/run_name", self.run_name_edit.text().strip())
         self.settings.setValue("data/save_image", save_image)
-        saved = f"{csv_path.name} + {png_path.name}" if save_image else csv_path.name
-        self._show_status(f"Saved {saved}", "success")
+        self._notify_saved_files(*written)
 
     def save_csv(self):
         if self.instrument_mode == "counter":
@@ -5158,7 +5805,7 @@ class OpenMCSWindow(QMainWindow):
             except OSError as error:
                 QMessageBox.critical(self, "Export failed", str(error))
                 return
-            self._show_status(f"Counter history exported to {path}", "success")
+            self._notify_saved_files(path)
             return
         if self.latest_counts is None or self.latest_metadata is None:
             return
@@ -5201,7 +5848,7 @@ class OpenMCSWindow(QMainWindow):
         except OSError as error:
             QMessageBox.critical(self, "Export failed", str(error))
             return
-        self._show_status(f"Histogram exported to {path}", "success")
+        self._notify_saved_files(path)
 
     def save_plot(self):
         if self.instrument_mode == "counter":
@@ -5220,7 +5867,57 @@ class OpenMCSWindow(QMainWindow):
         except Exception as error:
             QMessageBox.critical(self, "Image export failed", str(error))
             return
-        self._show_status(f"Plot image exported to {path}", "success")
+        self._notify_saved_files(path)
+
+    def _init_save_notification(self, status):
+        self.save_notice = QLabel()
+        self.save_notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.save_notice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.save_notice.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        status.addWidget(self.save_notice, 1)
+        self.save_notice.hide()
+        self.save_notice.installEventFilter(self)
+        self._save_notice_text = ""
+        self._save_notice_flash_step = 0
+        self._save_notice_timer = QTimer(self)
+        self._save_notice_timer.setInterval(500)
+        self._save_notice_timer.timeout.connect(self._advance_save_notification)
+
+    def _notify_saved_files(self, *paths):
+        """Flash the highlight while keeping the successfully written names readable."""
+        self._save_notice_text = "Saved: " + "  ·  ".join(Path(path).name for path in paths)
+        self.save_notice.setToolTip("\n".join(str(path) for path in paths))
+        self.save_notice.setAccessibleName(self._save_notice_text)
+        self._save_notice_flash_step = 0
+        self.status_message.hide()
+        self.save_notice.show()
+        self._fit_save_notification()
+        self._style_save_notification(True)
+        self._save_notice_timer.start()
+
+    def _fit_save_notification(self):
+        available = max(1, self.save_notice.contentsRect().width() - 12)
+        self.save_notice.setText(self.save_notice.fontMetrics().elidedText(
+            self._save_notice_text, Qt.TextElideMode.ElideMiddle, available))
+
+    def _style_save_notification(self, bright):
+        light = self.theme_combo.currentData() == "light"
+        if bright:
+            background, foreground = ("#b8efd6", "#143c2b") if light else ("#24553e", "#dcffea")
+        else:
+            background, foreground = ("#e7f8ef", "#143c2b") if light else ("#172c22", "#dcffea")
+        self.save_notice.setStyleSheet(
+            f"background:{background}; color:{foreground}; font-weight:600; padding:0 5px;")
+
+    def _advance_save_notification(self):
+        self._save_notice_flash_step += 1
+        step = self._save_notice_flash_step
+        if step <= 6:
+            self._style_save_notification(step % 2 == 0)
+        elif step >= 16:
+            self._save_notice_timer.stop()
+            self.save_notice.hide()
+            self.status_message.show()
 
     def _show_status(self, message, level="info"):
         info_color = "#526579" if getattr(self, "theme_combo", None) and \
@@ -5230,18 +5927,14 @@ class OpenMCSWindow(QMainWindow):
         self.status_message.setStyleSheet(f"color:{colors.get(level, MUTED)}")
 
     def closeEvent(self, event):
-        # Safety shutdown: request the existing hardware STOP before closing USB.
-        # Give the worker thread a short interval to dequeue and transmit it.
         if self.worker is not None:
-            try:
-                self.worker.send_command("p")
-                time.sleep(0.15)
-            except Exception:
-                pass
+            self._closing = True
+            self.disconnect_serial()
+            event.ignore()
+            return
         self._save_settings()
-        layout_editor = getattr(self, "_layout_editor", None)
-        if layout_editor is not None:
-            layout_editor.close()
+        if self._front_active:
+            self._toggle_front_panel()
         shortcuts_dialog = getattr(self, "_shortcuts_dialog", None)
         if shortcuts_dialog is not None:
             shortcuts_dialog.closeEvent = lambda close_event: close_event.accept()
@@ -5252,15 +5945,17 @@ class OpenMCSWindow(QMainWindow):
             # alive by the persistent modeless Setup dialog.
             dialog.closeEvent = lambda close_event: close_event.accept()
             dialog.close()
-        if self.worker is not None:
-            self.worker.stop()
-            self.worker.wait(1500)
         event.accept()
 
 
 DARK_STYLE_SHEET = f"""
 QWidget {{ background:{BG}; color:{TEXT}; font-family:"Segoe UI","Inter",sans-serif; font-size:10pt; }}
 QMainWindow {{ background:{BG}; }}
+QLabel {{ background:transparent; }}
+QScrollBar:vertical {{ background:{PANEL}; width:10px; margin:2px; }}
+QScrollBar::handle:vertical {{ background:{BORDER}; min-height:28px; border-radius:4px; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background:transparent; }}
 QLabel#AppTitle {{ font-size:23pt; font-weight:700; color:#f5f8fc; }}
 QLabel#CompactTitle {{ font-size:11pt; font-weight:700; color:#f5f8fc; }}
 QLabel#AppSubtitle {{ font-size:9.5pt; color:{MUTED}; }}
@@ -5271,6 +5966,7 @@ QLabel#ConnectionBadge[connected="true"] {{ color:{GREEN}; background:#11241f; b
 QFrame#ControlBar, QFrame#PlotPanel, QFrame#SelectionPanel, QGroupBox {{ background:{PANEL}; border:1px solid {BORDER}; border-radius:7px; }}
 QLabel#SelectionCaption {{ color:{CYAN}; font-weight:700; padding-right:8px; }}
 QLabel#SelectionInfo {{ color:{TEXT}; font-family:"Consolas","Cascadia Mono",monospace; font-size:9pt; }}
+QFrame#ModeNavigation {{ background:{PANEL}; border-bottom:1px solid {BORDER}; }}
 QFrame#ModeSwitch {{ background:#0e151d; border:1px solid #34465a; border-radius:7px; }}
 QLabel#ModeLabel {{ color:{MUTED}; font-size:8pt; font-weight:700; padding:0 6px; }}
 QGroupBox {{ margin-top:11px; padding-top:11px; font-weight:600; }}
@@ -5278,6 +5974,10 @@ QGroupBox::title {{ subcontrol-origin:margin; left:10px; padding:0 5px; color:#c
 QFrame#MetricValue {{ background:{PANEL_2}; border:1px solid {BORDER}; border-radius:5px; }}
 QLabel#MetricCaption {{ color:{MUTED}; font-size:8.5pt; }}
 QLabel#MetricNumber {{ font-size:13pt; font-weight:650; color:#f4f8fc; }}
+QFrame#CounterCard {{ background:{PANEL_2}; border:1px solid {BORDER}; border-radius:8px; }}
+QLabel#CounterCaption {{ color:{MUTED}; font-size:8.5pt; font-weight:700; background:transparent; }}
+QLabel#CounterNumber {{ color:{CYAN}; font-size:18pt; font-weight:700; font-family:"Consolas","Cascadia Mono",monospace; background:transparent; }}
+QLabel#CounterNumber[channel="trigger"] {{ color:{AMBER}; }}
 QPushButton, QComboBox, QSpinBox, QDoubleSpinBox {{ background:{PANEL_2}; border:1px solid #34465a; border-radius:5px; min-height:28px; padding:1px 9px; }}
 QPushButton:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{ border-color:#52708e; background:#1b2835; }}
 QPushButton:pressed {{ background:#0f1821; }}
@@ -5292,7 +5992,7 @@ QPushButton#ModeButton:checked {{ background:#176b87; border-color:#36c5f0; colo
 QPushButton#ROIButton {{ min-width:72px; font-weight:650; }}
 QPushButton#ROIButton:checked {{ background:#176445; border-color:#3ddc97; color:white; }}
 QComboBox::drop-down {{ border:0; width:24px; }}
-QCheckBox {{ spacing:7px; }}
+QCheckBox {{ spacing:7px; background:transparent; }}
 QScrollArea {{ background:transparent; }}
 QTabWidget::pane {{ border:1px solid {BORDER}; border-radius:6px; background:{PANEL}; top:-1px; }}
 QTabBar::tab {{ background:{PANEL_2}; border:1px solid {BORDER}; padding:7px 13px; min-width:78px; }}
@@ -5301,7 +6001,8 @@ QTabBar::tab:last {{ border-top-right-radius:5px; }}
 QTabBar::tab:selected {{ background:{PANEL}; color:{CYAN}; border-bottom-color:{PANEL}; font-weight:650; }}
 QStatusBar {{ background:#0d141c; border-top:1px solid {BORDER}; }}
 QStatusBar::item {{ border:none; }}
-QSplitter::handle {{ background:{BORDER}; width:2px; }}
+QSplitter::handle {{ background:{BORDER}; }}
+QSplitter::handle:hover {{ background:{CYAN}; }}
 QToolTip {{ color:{TEXT}; background:#1c2733; border:1px solid #41556a; }}
 """
 
